@@ -1,0 +1,650 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Goldbach 本地形式化工作台</title>
+<style>
+  :root {
+    --bg: #0d1117;
+    --panel: #161b22;
+    --panel2: #1c222b;
+    --border: #30363d;
+    --text: #e6edf3;
+    --muted: #8b949e;
+    --accent: #58a6ff;
+    --green: #3fb950;
+    --amber: #d29922;
+    --red: #f85149;
+    --purple: #bc8cff;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", sans-serif;
+    background: var(--bg); color: var(--text); font-size: 14px; line-height: 1.5;
+  }
+  header {
+    display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px;
+    padding: 12px 20px; background: var(--panel); border-bottom: 1px solid var(--border);
+    position: sticky; top: 0; z-index: 20;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; }
+  .brand h1 { margin: 0; font-size: 17px; font-weight: 600; letter-spacing: 0.2px; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 5px; padding: 2px 9px; border-radius: 999px;
+    font-size: 12px; border: 1px solid var(--border); background: var(--panel2); color: var(--muted);
+    font-family: var(--mono);
+  }
+  .pill.ok { border-color: rgba(63,185,80,.45); color: var(--green); }
+  .pill.warn { border-color: rgba(210,153,34,.45); color: var(--amber); }
+  .pill.err { border-color: rgba(248,81,73,.45); color: var(--red); }
+  .pill.blue { border-color: rgba(88,166,255,.45); color: var(--accent); }
+  .actions { display: flex; gap: 8px; flex-wrap: wrap; }
+  button {
+    background: var(--panel2); color: var(--text); border: 1px solid var(--border);
+    border-radius: 6px; padding: 6px 12px; cursor: pointer; font-size: 13px; font-weight: 500;
+  }
+  button:hover { border-color: var(--accent); color: #fff; }
+  button.primary { background: #1f6feb; border-color: #388bfd; color: #fff; }
+  button.primary:hover { background: #388bfd; }
+  button.danger { border-color: rgba(248,81,73,.5); color: var(--red); }
+  button.sm { padding: 3px 8px; font-size: 12px; }
+
+  nav {
+    display: flex; gap: 4px; padding: 0 20px; background: var(--panel); border-bottom: 1px solid var(--border);
+    overflow-x: auto;
+  }
+  nav button {
+    background: transparent; border: none; border-bottom: 2px solid transparent; border-radius: 0;
+    padding: 10px 14px; color: var(--muted);
+  }
+  nav button.active { color: var(--text); border-bottom-color: var(--accent); }
+
+  main { max-width: 1440px; margin: 0 auto; padding: 18px 20px 40px; }
+  .tab { display: none; }
+  .tab.active { display: block; }
+
+  .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 12px; margin-bottom: 18px; }
+  .kpi {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 14px 16px;
+  }
+  .kpi .label { color: var(--muted); font-size: 12px; }
+  .kpi .val { font-size: 24px; font-weight: 700; margin-top: 2px; font-family: var(--mono); }
+
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  @media (max-width: 980px) { .grid2 { grid-template-columns: 1fr; } }
+
+  .card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 16px;
+    margin-bottom: 16px;
+  }
+  .card h2 { margin: 0 0 12px; font-size: 15px; display: flex; justify-content: space-between; align-items: center; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 10px; }
+  input, select, textarea {
+    background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 6px;
+    padding: 7px 10px; font-size: 13px; font-family: inherit;
+  }
+  input.mono, textarea.mono { font-family: var(--mono); }
+  .grow { flex: 1; min-width: 180px; }
+
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; font-size: 12px; text-transform: uppercase; letter-spacing: .3px; }
+  tr:hover td { background: rgba(88,166,255,.04); }
+  code { font-family: var(--mono); font-size: 12px; background: var(--panel2); padding: 1px 5px; border-radius: 4px; }
+  pre {
+    background: #090d13; border: 1px solid var(--border); border-radius: 6px; padding: 12px;
+    overflow: auto; font-family: var(--mono); font-size: 12px; line-height: 1.45; max-height: 460px;
+    margin: 8px 0 0;
+  }
+  .sig { font-family: var(--mono); font-size: 12px; color: #c9d1d9; word-break: break-word; }
+  .muted { color: var(--muted); font-size: 12px; }
+  .toast {
+    position: fixed; right: 20px; bottom: 20px; background: var(--panel2); border: 1px solid var(--accent);
+    padding: 10px 14px; border-radius: 8px; box-shadow: 0 8px 24px rgba(0,0,0,.45); display: none; z-index: 50;
+    max-width: 460px;
+  }
+  .dag-wrap {
+    display: grid; grid-template-columns: 2fr 1fr; gap: 14px; align-items: start;
+  }
+  @media (max-width: 1080px) { .dag-wrap { grid-template-columns: 1fr; } }
+  .svg-box {
+    background: #090d13; border: 1px solid var(--border); border-radius: 8px;
+    overflow: auto; min-height: 420px; max-height: 620px; padding: 12px;
+  }
+  .banner {
+    background: rgba(88,166,255,.08); border: 1px solid rgba(88,166,255,.35); border-radius: 6px;
+    padding: 10px 12px; margin-bottom: 14px; font-size: 13px; display: flex; justify-content: space-between;
+    align-items: center; gap: 10px; flex-wrap: wrap;
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <h1>Goldbach 本地形式化工作台</h1>
+    <span id="hdrToolchain" class="pill blue">Lean ...</span>
+    <span id="hdrMathlib" class="pill">Mathlib ...</span>
+    <span class="pill ok">0-AI 确定性内核</span>
+  </div>
+  <div class="actions">
+    <button onclick="doSync()">刷新扫描</button>
+    <button class="primary" onclick="triggerBuild()">全量构建 (DAG)</button>
+    <button onclick="triggerAudit('none')">公理审计</button>
+    <button id="btnKernelAudit" onclick="triggerAudit('leanchecker')" style="display:none">独立内核复检</button>
+  </div>
+</header>
+
+<nav>
+  <button class="active" data-tab="libs" onclick="switchTab('libs', this)">依赖库导入与合并</button>
+  <button data-tab="dag" onclick="switchTab('dag', this)">跨库依赖图 (DAG)</button>
+  <button data-tab="catalog" onclick="switchTab('catalog', this)">引理与声明检索</button>
+  <button data-tab="paper" onclick="switchTab('paper', this)">新建论文 & 裁剪导出</button>
+  <button data-tab="console" onclick="switchTab('console', this)">构建与审计日志</button>
+</nav>
+
+<main>
+  <div class="banner">
+    <div>
+      <strong>VS Code 统一工作区：</strong><code id="wsPath">-</code>
+      &nbsp;|&nbsp;
+      <strong>终端激活：</strong><code id="activateCmd">-</code>
+    </div>
+    <button class="sm" onclick="copyText(document.getElementById('wsPath').textContent)">复制工作区路径</button>
+  </div>
+
+  <!-- TAB 1: LIBRARIES & MERGE -->
+  <section id="tab-libs" class="tab active">
+    <div class="kpis" id="kpiGrid"></div>
+
+    <div class="card">
+      <h2>一键导入并合并数学工程（对齐 CI Lean &amp; Mathlib 基线）</h2>
+      <div class="row">
+        <input id="impSource" class="grow mono" placeholder="本地 Lean 工程路径（如 /path/to/goldbach-grh-circle-toolkit）或 Git URL" />
+        <input id="impName" style="width:180px" placeholder="包名（可选，自动推导）" />
+        <select id="impKind">
+          <option value="library">依赖库 (library)</option>
+          <option value="paper">论文工程 (paper)</option>
+        </select>
+      </div>
+      <div class="row">
+        <input id="impOnlyRoots" class="grow mono" placeholder="仅导入模块根（逗号分隔，可选，如 GoldbachCircleToolkit）" />
+        <input id="impExclude" class="grow mono" placeholder="排除模块（逗号分隔，可选，如 Examples）" />
+        <label class="muted"><input type="checkbox" id="impReplace" /> 覆盖同名包</label>
+        <label class="muted"><input type="checkbox" id="impAllowMismatch" /> 允许版本偏差</label>
+        <button class="primary" onclick="doImport()">导入并合并</button>
+      </div>
+      <div class="muted">支持标准 Lake 仓库（lakefile.toml / lakefile.lean）与纯 <code>lean/</code> 目录结构；自动检查 toolchain/Mathlib 对齐、模块命名冲突与循环依赖，并刷新 VS Code 工作区。</div>
+    </div>
+
+    <div class="card">
+      <h2>已合并工程列表</h2>
+      <table>
+        <thead>
+          <tr><th>名称</th><th>类型</th><th>模块根 (Roots)</th><th>模块 / 声明</th><th>CI 对齐</th><th>源码路径</th><th>操作</th></tr>
+        </thead>
+        <tbody id="pkgBody"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- TAB 2: DEPENDENCY DAG -->
+  <section id="tab-dag" class="tab">
+    <div class="card">
+      <div class="row" style="justify-content:space-between;">
+        <div class="row" style="margin:0;">
+          <label class="muted">筛选工程：</label>
+          <select id="dagPkgFilter" onchange="loadGraph()"><option value="">全部已合并工程</option></select>
+          <span class="pill ok">PROVED</span>
+          <span class="pill warn">CONDITIONAL / SORRY</span>
+          <span class="pill err">VIOLATION / FAILED</span>
+          <span class="pill">UNBUILT</span>
+          <span class="pill blue">虚线 = 跨库引用</span>
+        </div>
+        <button class="sm" onclick="loadGraph()">重绘 DAG</button>
+      </div>
+      <div class="dag-wrap">
+        <div class="svg-box" id="dagSvgBox"></div>
+        <div class="card" style="margin:0;">
+          <h2>确定性自包含审计切片 (0-AI)</h2>
+          <div id="slicePanel" class="muted">点击左侧任意模块节点，查看其完整非 Mathlib 自定义定义、公理依赖与 <code>import</code> 片段。</div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 3: LEMMA CATALOG -->
+  <section id="tab-catalog" class="tab">
+    <div class="card">
+      <h2>全局声明与引理检索（多关键词 AND 精确匹配，0 AI 毫秒响应）</h2>
+      <div class="row">
+        <input id="qText" class="grow mono" placeholder="输入关键词（如 greedy_hitting_set、Finset Disjoint、ramanujan）" onkeydown="if(event.key==='Enter') runSearch()" />
+        <select id="qPkg"><option value="">全部工程</option></select>
+        <select id="qKind">
+          <option value="">全部类型</option>
+          <option value="theorem">theorem</option>
+          <option value="lemma">lemma</option>
+          <option value="def">def</option>
+          <option value="abbrev">abbrev</option>
+          <option value="structure">structure</option>
+          <option value="inductive">inductive</option>
+          <option value="axiom">axiom</option>
+        </select>
+        <select id="qStatus">
+          <option value="">全部状态</option>
+          <option value="PROVED">PROVED</option>
+          <option value="SORRY">SORRY</option>
+          <option value="FORBIDDEN_AXIOM">FORBIDDEN_AXIOM</option>
+          <option value="UNBUILT">UNBUILT</option>
+        </select>
+        <button class="primary" onclick="runSearch()">检索</button>
+      </div>
+      <table>
+        <thead>
+          <tr><th>状态</th><th>类型</th><th>完整名称 &amp; 签名</th><th>所属模块</th><th>公理 / 风险</th><th>操作</th></tr>
+        </thead>
+        <tbody id="searchBody"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- TAB 4: NEW PAPER & EXPORT -->
+  <section id="tab-paper" class="tab">
+    <div class="grid2">
+      <div class="card">
+        <h2>新建形式化论文工程（自动挂载全部已合并依赖库）</h2>
+        <div class="row"><input id="paperName" class="grow" placeholder="论文目录名（如 my-circle-paper）" /></div>
+        <div class="row"><input id="paperRoot" class="grow mono" placeholder="Lean 模块根名（可选，如 MyCirclePaper）" /></div>
+        <div class="row"><input id="paperDesc" class="grow" placeholder="简短描述（可选）" /></div>
+        <div class="muted" style="margin-bottom:6px;">初始要 <code>import</code> 的已合并模块（每行一个，留空则仅 import Mathlib）：</div>
+        <textarea id="paperImports" class="mono" rows="5" style="width:100%;" placeholder="GoldbachCircleToolkit.GreedyHittingSet"></textarea>
+        <div class="row" style="margin-top:10px;">
+          <button class="primary" onclick="doNewPaper()">创建论文并同步 VS Code</button>
+        </div>
+        <pre id="paperResult" style="display:none;"></pre>
+      </div>
+
+      <div class="card">
+        <h2>按最小传递闭包裁剪导出（交付甲方 / 对接 CI）</h2>
+        <div class="muted" style="margin-bottom:6px;">输入目标模块（每行一个）；导出器自动计算最小上游依赖闭包，附带 <code>MANIFEST.json</code> 与离线 <code>verify_bundle.py</code>：</div>
+        <textarea id="expModules" class="mono" rows="5" style="width:100%;" placeholder="MyCirclePaper.Main"></textarea>
+        <div class="row" style="margin-top:8px;">
+          <input id="expOut" class="grow mono" placeholder="输出路径（留空默认写入 .wb/reports/bundle_*.tar.gz）" />
+          <label class="muted"><input type="checkbox" id="expOleans" /> 打包预编译 .olean</label>
+        </div>
+        <div class="row">
+          <button class="primary" onclick="doExport()">导出最小自包含包</button>
+        </div>
+        <pre id="expResult" style="display:none;"></pre>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 5: BUILD & AUDIT CONSOLE -->
+  <section id="tab-console" class="tab">
+    <div class="card">
+      <h2>后台任务与实时日志 <button class="sm" onclick="loadJobs()">刷新任务</button></h2>
+      <div class="row" id="jobTabs"></div>
+      <div id="jobMeta" class="muted" style="margin-bottom:8px;"></div>
+      <pre id="jobLog">暂无任务记录。点击顶部「全量构建」或「公理审计」开始。</pre>
+    </div>
+  </section>
+</main>
+
+<div id="toast" class="toast"></div>
+
+<script>
+let activeJobId = null;
+let pollTimer = null;
+let cachedMeta = {};
+
+function toast(msg, isErr = false) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.style.borderColor = isErr ? 'var(--red)' : 'var(--accent)';
+  el.style.display = 'block';
+  clearTimeout(el._t);
+  el._t = setTimeout(() => { el.style.display = 'none'; }, 4200);
+}
+
+function copyText(t) {
+  navigator.clipboard?.writeText(t).then(() => toast('已复制: ' + t)).catch(() => toast(t));
+}
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+function statusPill(st) {
+  if (st === 'PROVED') return '<span class="pill ok">PROVED</span>';
+  if (st === 'CONDITIONAL' || st === 'OPEN_SORRY' || st === 'SORRY') return `<span class="pill warn">${esc(st)}</span>`;
+  if (st === 'AXIOM_VIOLATION' || st === 'FORBIDDEN_AXIOM' || st === 'BUILD_FAILED' || st === 'AUDIT_ERROR') return `<span class="pill err">${esc(st)}</span>`;
+  return `<span class="pill">${esc(st || 'UNBUILT')}</span>`;
+}
+
+async function api(path, opts = {}) {
+  const res = await fetch(path, { headers: {'Content-Type': 'application/json'}, ...opts });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+  return data;
+}
+
+function switchTab(id, btn) {
+  document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
+  document.querySelectorAll('nav button').forEach(b => b.classList.remove('active'));
+  document.getElementById('tab-' + id).classList.add('active');
+  if (btn) btn.classList.add('active');
+  if (id === 'dag') loadGraph();
+  if (id === 'catalog') runSearch();
+  if (id === 'console') loadJobs();
+}
+
+async function loadOverview() {
+  const ov = await api('/api/overview');
+  cachedMeta = ov.meta || {};
+  document.getElementById('hdrToolchain').textContent = cachedMeta.toolchain || 'Lean 4';
+  document.getElementById('hdrMathlib').textContent = 'Mathlib ' + (cachedMeta.mathlib_rev || 'unpinned').slice(0, 12);
+  document.getElementById('wsPath').textContent = cachedMeta.workspace_dir || '-';
+  document.getElementById('activateCmd').textContent = 'source ' + (cachedMeta.activate_script || '');
+  document.getElementById('btnKernelAudit').style.display = cachedMeta.leanchecker_ready ? 'inline-block' : 'none';
+
+  const c = ov.counts || {};
+  const st = c.by_status || {};
+  const kpis = [
+    ['合并依赖库 / 论文', `${c.libraries || 0} / ${c.papers || 0}`],
+    ['托管 Lean 模块', c.modules || 0],
+    ['公开定理 / 总声明', `${c.public_theorems || 0} / ${c.declarations || 0}`],
+    ['跨库依赖边', c.cross_package_edges || 0],
+    ['已闭环 (PROVED)', st.PROVED || 0],
+    ['含 sorry / 条件依赖', (st.OPEN_SORRY || 0) + (st.CONDITIONAL || 0)],
+  ];
+  document.getElementById('kpiGrid').innerHTML = kpis.map(([l, v]) =>
+    `<div class="kpi"><div class="label">${esc(l)}</div><div class="val">${esc(v)}</div></div>`
+  ).join('');
+
+  const pkgs = ov.packages || [];
+  const pkgOptions = '<option value="">全部工程</option>' + pkgs.map(p => `<option value="${esc(p.name)}">${esc(p.name)} (${esc(p.kind)})</option>`).join('');
+  document.getElementById('dagPkgFilter').innerHTML = pkgOptions;
+  document.getElementById('qPkg').innerHTML = pkgOptions;
+
+  document.getElementById('pkgBody').innerHTML = pkgs.length ? pkgs.map(p => `
+    <tr>
+      <td><strong>${esc(p.name)}</strong>${p.git_rev ? `<div class="muted">@${esc(p.git_rev)}</div>` : ''}</td>
+      <td><span class="pill ${p.kind === 'paper' ? 'blue' : ''}">${esc(p.kind)}</span></td>
+      <td><code>${esc((p.roots || []).join(', '))}</code></td>
+      <td>${p.module_count} / ${p.decl_count}</td>
+      <td>${p.alignment_status === 'aligned' ? '<span class="pill ok">ALIGNED</span>' : p.alignment_status === 'inherited' ? '<span class="pill blue">INHERITED</span>' : '<span class="pill warn">MISMATCH</span>'}</td>
+      <td><code title="${esc(p.lean_root)}">${esc(p.lean_root)}</code></td>
+      <td>
+        <button class="sm" onclick="triggerBuild('${esc(p.name)}')">构建</button>
+        <button class="sm" onclick="triggerAudit('none', '${esc(p.name)}')">审计</button>
+        <button class="sm danger" onclick="doRemove('${esc(p.name)}')">移除</button>
+      </td>
+    </tr>
+  `).join('') : '<tr><td colspan="7" class="muted">尚未导入任何数学工程。在上方填入本地路径或 Git URL 一键合并。</td></tr>';
+}
+
+async function doSync() {
+  try {
+    const r = await api('/api/sync', { method: 'POST', body: '{}' });
+    toast(`扫描同步完成：${r.modules} 模块，${r.cross_edges} 条跨库依赖边`);
+    await loadOverview();
+  } catch (e) { toast(e.message, true); }
+}
+
+async function doImport() {
+  const source = document.getElementById('impSource').value.trim();
+  if (!source) return toast('请先输入本地路径或 Git URL', true);
+  const splitCsv = v => v.split(',').map(s => s.trim()).filter(Boolean);
+  try {
+    const r = await api('/api/import', {
+      method: 'POST',
+      body: JSON.stringify({
+        source,
+        name: document.getElementById('impName').value.trim() || null,
+        kind: document.getElementById('impKind').value,
+        only_roots: splitCsv(document.getElementById('impOnlyRoots').value),
+        exclude_modules: splitCsv(document.getElementById('impExclude').value),
+        replace: document.getElementById('impReplace').checked,
+        allow_mismatch: document.getElementById('impAllowMismatch').checked,
+      }),
+    });
+    toast(`已导入 ${r.package.name}（${r.module_count} 个模块），VS Code 工作区已同步`);
+    await loadOverview();
+  } catch (e) { toast(e.message, true); }
+}
+
+async function doRemove(name) {
+  if (!confirm(`确定从工作台移除工程 ${name} 吗？（不会删除原始源码目录）`)) return;
+  try {
+    await api('/api/remove', { method: 'POST', body: JSON.stringify({ name }) });
+    toast(`已移除 ${name}`);
+    await loadOverview();
+  } catch (e) { toast(e.message, true); }
+}
+
+async function triggerBuild(pkg = null) {
+  try {
+    const r = await api('/api/build', { method: 'POST', body: JSON.stringify({ package: pkg }) });
+    activeJobId = r.job_id;
+    switchTab('console', document.querySelector('nav button[data-tab="console"]'));
+    toast(`已启动 DAG 构建任务 ${r.job_id}`);
+    startJobPolling();
+  } catch (e) { toast(e.message, true); }
+}
+
+async function triggerAudit(kernel = 'none', pkg = null) {
+  try {
+    const r = await api('/api/audit', { method: 'POST', body: JSON.stringify({ package: pkg, kernel }) });
+    activeJobId = r.job_id;
+    switchTab('console', document.querySelector('nav button[data-tab="console"]'));
+    toast(`已启动公理审计任务 ${r.job_id} (kernel=${kernel})`);
+    startJobPolling();
+  } catch (e) { toast(e.message, true); }
+}
+
+function startJobPolling() {
+  clearInterval(pollTimer);
+  loadJobs();
+  pollTimer = setInterval(async () => {
+    const running = await loadJobs();
+    if (!running) {
+      clearInterval(pollTimer);
+      loadOverview();
+    }
+  }, 1000);
+}
+
+async function loadJobs() {
+  const data = await api('/api/jobs');
+  const jobs = data.jobs || [];
+  if (!activeJobId && jobs.length) activeJobId = jobs[0].job_id;
+  document.getElementById('jobTabs').innerHTML = jobs.map(j =>
+    `<button class="sm ${j.job_id === activeJobId ? 'primary' : ''}" onclick="activeJobId='${j.job_id}';loadJobs()">${esc(j.kind)} #${esc(j.job_id)} [${esc(j.status)}]</button>`
+  ).join('');
+  const cur = jobs.find(j => j.job_id === activeJobId);
+  if (cur) {
+    document.getElementById('jobMeta').innerHTML =
+      `任务 <code>${esc(cur.job_id)}</code> · 类型 <code>${esc(cur.kind)}</code> · 状态 ${statusPill(cur.status === 'ok' ? 'PROVED' : cur.status === 'failed' ? 'BUILD_FAILED' : 'RUNNING')} · 开始 ${esc(cur.started_at)}`;
+    const tail = cur.result && Object.keys(cur.result).length ? '\n--- SUMMARY ---\n' + JSON.stringify(cur.result.summary || {
+      ok: cur.result.ok, total: cur.result.total_modules, compiled: cur.result.compiled_count,
+      cache_hits: cur.result.cache_hits, wall_s: cur.result.wall_s, peak_rss_mb: cur.result.peak_rss_mb
+    }, null, 2) : '';
+    document.getElementById('jobLog').textContent = (cur.logs || []).join('\n') + tail;
+  }
+  return jobs.some(j => j.status === 'running');
+}
+
+async function loadGraph() {
+  const pkg = document.getElementById('dagPkgFilter').value;
+  const data = await api('/api/graph' + (pkg ? '?package=' + encodeURIComponent(pkg) : ''));
+  const box = document.getElementById('dagSvgBox');
+  const nodes = data.nodes || [];
+  const edges = data.edges || [];
+  if (!nodes.length) {
+    box.innerHTML = '<div class="muted" style="padding:20px;">暂无模块节点。</div>';
+    return;
+  }
+  // Compute topological depth (bottom = leaf deps, top = consumers)
+  const depsMap = {};
+  nodes.forEach(n => { depsMap[n.id] = []; });
+  edges.forEach(e => { if (depsMap[e.from]) depsMap[e.from].push(e.to); });
+  const depth = {};
+  function getDepth(id, vis = new Set()) {
+    if (depth[id] !== undefined) return depth[id];
+    if (vis.has(id)) return 0;
+    vis.add(id);
+    const ds = depsMap[id] || [];
+    depth[id] = ds.length ? 1 + Math.max(...ds.map(d => getDepth(d, vis))) : 0;
+    return depth[id];
+  }
+  nodes.forEach(n => getDepth(n.id));
+  const layers = {};
+  nodes.forEach(n => { const d = depth[n.id] || 0; (layers[d] = layers[d] || []).push(n); });
+  const maxLayer = Math.max(...Object.keys(layers).map(Number));
+
+  const nodeW = 220, nodeH = 44, gapX = 24, gapY = 74, pad = 28;
+  const maxCols = Math.max(...Object.values(layers).map(a => a.length));
+  const W = Math.max(700, pad * 2 + maxCols * (nodeW + gapX));
+  const H = Math.max(420, pad * 2 + (maxLayer + 1) * (nodeH + gapY));
+
+  const pos = {};
+  Object.entries(layers).forEach(([dStr, arr]) => {
+    const d = Number(dStr);
+    const rowY = pad + (maxLayer - d) * (nodeH + gapY);
+    arr.forEach((n, idx) => {
+      pos[n.id] = { x: pad + idx * (nodeW + gapX), y: rowY };
+    });
+  });
+
+  const colorOf = st => st === 'PROVED' ? '#3fb950' : (st === 'CONDITIONAL' || st === 'OPEN_SORRY') ? '#d29922' : (st === 'AXIOM_VIOLATION' || st === 'BUILD_FAILED') ? '#f85149' : '#6e7681';
+  const edgeSvg = edges.map(e => {
+    const a = pos[e.from], b = pos[e.to];
+    if (!a || !b) return '';
+    const x1 = a.x + nodeW / 2, y1 = a.y + nodeH;
+    const x2 = b.x + nodeW / 2, y2 = b.y;
+    const my = (y1 + y2) / 2;
+    const stroke = e.cross_package ? '#58a6ff' : '#484f58';
+    const dash = e.cross_package ? 'stroke-dasharray="5,4"' : '';
+    return `<path d="M${x1},${y1} C${x1},${my} ${x2},${my} ${x2},${y2}" fill="none" stroke="${stroke}" stroke-width="${e.cross_package ? 2 : 1.3}" ${dash} opacity="0.85"/>`;
+  }).join('');
+
+  const nodeSvg = nodes.map(n => {
+    const p = pos[n.id];
+    const col = colorOf(n.audit_status);
+    const shortLabel = n.id.length > 26 ? '…' + n.id.slice(-25) : n.id;
+    return `<g style="cursor:pointer" onclick="loadSlice('${esc(n.id)}')">
+      <rect x="${p.x}" y="${p.y}" width="${nodeW}" height="${nodeH}" rx="7" fill="#161b22" stroke="${col}" stroke-width="1.8"/>
+      <text x="${p.x + 10}" y="${p.y + 18}" fill="#e6edf3" font-size="11.5" font-family="monospace" font-weight="600">${esc(shortLabel)}</text>
+      <text x="${p.x + 10}" y="${p.y + 34}" fill="#8b949e" font-size="10.5">${esc(n.package)} · ${esc(n.audit_status || 'UNBUILT')}</text>
+    </g>`;
+  }).join('');
+
+  box.innerHTML = `<svg width="${W}" height="${H}" xmlns="http://www.w3.org/2000/svg">${edgeSvg}${nodeSvg}</svg>`;
+}
+
+async function loadSlice(mod, decl = null) {
+  const panel = document.getElementById('slicePanel');
+  panel.innerHTML = '<span class="muted">加载中...</span>';
+  try {
+    const q = '?module=' + encodeURIComponent(mod) + (decl ? '&decl=' + encodeURIComponent(decl) : '');
+    const s = await api('/api/slice' + q);
+    const defs = s.custom_non_mathlib_definitions || [];
+    const flags = s.static_flags || [];
+    const mods = s.transitive_workspace_modules || [];
+    panel.innerHTML = `
+      <div class="row" style="justify-content:space-between;">
+        <strong><code>${esc(s.module)}</code></strong>
+        <button class="sm" onclick="copyText('import ${esc(s.module)}')">复制 import</button>
+      </div>
+      <div class="muted">所属工程：${esc(s.package)} · 传递依赖模块数：${mods.length} · 自定义非 Mathlib 定义：${defs.length}</div>
+      ${flags.length ? `<div style="margin-top:8px;"><strong>静态审计红旗：</strong>${flags.map(f => `<div class="muted">• [${esc(f.severity)}] ${esc(f.module)}:${f.line || '-'} — ${esc(f.message)}</div>`).join('')}</div>` : '<div class="muted" style="margin-top:8px;">静态红旗：无</div>'}
+      <div style="margin-top:10px;"><strong>传递依赖闭包 (rests_on)：</strong>
+        <pre>${esc(mods.map(m => `${m.module} [${m.package}] sha256=${m.sha256.slice(0,12)}${m.has_sorry ? ' (SORRY)' : ''}`).join('\n'))}</pre>
+      </div>
+      <div style="margin-top:10px;"><strong>展开的非 Mathlib 自定义定义（前 25 条）：</strong>
+        <pre>${esc(defs.length ? defs.slice(0, 25).map(d => `[${d.module}] ${d.signature}`).join('\n\n') : '(无 — 纯 Mathlib 依赖)')}</pre>
+      </div>
+    `;
+  } catch (e) {
+    panel.innerHTML = `<span class="pill err">${esc(e.message)}</span>`;
+  }
+}
+
+async function runSearch() {
+  const params = new URLSearchParams();
+  const q = document.getElementById('qText').value.trim();
+  if (q) params.set('q', q);
+  if (document.getElementById('qPkg').value) params.set('package', document.getElementById('qPkg').value);
+  if (document.getElementById('qKind').value) params.set('kind', document.getElementById('qKind').value);
+  if (document.getElementById('qStatus').value) params.set('status', document.getElementById('qStatus').value);
+  const data = await api('/api/search?' + params.toString());
+  const rows = data.declarations || [];
+  document.getElementById('searchBody').innerHTML = rows.length ? rows.map(r => `
+    <tr>
+      <td>${statusPill(r.audit_status)}</td>
+      <td><code>${esc(r.kind)}</code></td>
+      <td>
+        <div><strong><code>${esc(r.full_name)}</code></strong></div>
+        <div class="sig">${esc(r.signature)}</div>
+        ${r.docstring ? `<div class="muted">${esc(r.docstring.slice(0, 180))}</div>` : ''}
+      </td>
+      <td><code>${esc(r.module)}:${r.line}</code><div class="muted">${esc(r.package)}</div></td>
+      <td>
+        <div class="muted">${esc((r.axioms || []).join(', ') || '-')}</div>
+        ${r.nat_sub_risk ? '<span class="pill warn">Nat 减法提示</span>' : ''}
+      </td>
+      <td>
+        <button class="sm" onclick="copyText('import ${esc(r.module)}')">复制 import</button>
+        <button class="sm" onclick="switchTab('dag', document.querySelector('nav button[data-tab=dag]'));loadSlice('${esc(r.module)}','${esc(r.full_name)}')">审计切片</button>
+      </td>
+    </tr>
+  `).join('') : '<tr><td colspan="6" class="muted">没有匹配的声明。</td></tr>';
+}
+
+async function doNewPaper() {
+  const name = document.getElementById('paperName').value.trim();
+  if (!name) return toast('请填写论文目录名', true);
+  const imports = document.getElementById('paperImports').value.split('\n').map(s => s.trim()).filter(Boolean);
+  try {
+    const r = await api('/api/new-paper', {
+      method: 'POST',
+      body: JSON.stringify({
+        name,
+        module_root: document.getElementById('paperRoot').value.trim() || null,
+        description: document.getElementById('paperDesc').value.trim(),
+        imports,
+      }),
+    });
+    const out = document.getElementById('paperResult');
+    out.style.display = 'block';
+    out.textContent = JSON.stringify(r, null, 2);
+    toast(`已创建论文工程 ${r.paper} 并同步 VS Code 工作区`);
+    await loadOverview();
+  } catch (e) { toast(e.message, true); }
+}
+
+async function doExport() {
+  const modules = document.getElementById('expModules').value.split('\n').map(s => s.trim()).filter(Boolean);
+  if (!modules.length) return toast('请至少填写一个目标模块名', true);
+  try {
+    const r = await api('/api/export', {
+      method: 'POST',
+      body: JSON.stringify({
+        modules,
+        out: document.getElementById('expOut').value.trim() || null,
+        include_oleans: document.getElementById('expOleans').checked,
+      }),
+    });
+    const out = document.getElementById('expResult');
+    out.style.display = 'block';
+    out.textContent = JSON.stringify(r, null, 2);
+    toast(`导出完成：${r.module_count} 个最小闭包模块 -> ${r.output}`);
+  } catch (e) { toast(e.message, true); }
+}
+
+loadOverview();
+</script>
+</body>
+</html>

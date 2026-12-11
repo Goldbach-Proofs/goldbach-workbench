@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "goldbach-workbench"
+version = "0.1.0"
+description = "Local Linux formalization workbench and multi-library dependency merger aligned with Goldbach CI (Lean 4.36.0 + Mathlib)"
+readme = "README.md"
+license = {text = "Apache-2.0"}
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+gb-workbench = "goldbach_workbench.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+goldbach_workbench = ["web/*.html"]
