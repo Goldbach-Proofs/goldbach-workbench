@@ -11,17 +11,22 @@ from .config import parse_lake_manifest
 
 SEGMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 IMPORT_LINE_RE = re.compile(r"^\s*(?:(?:public|private|meta)\s+)*import\s+([A-Za-z_][A-Za-z0-9_.]*)\s*$")
+_IDENT_PART = r"(?:«[^»]+»|[A-Za-z_\u0080-\uffff][A-Za-z0-9_'\u0080-\uffff]*)"
+_QUAL_IDENT = rf"{_IDENT_PART}(?:\.{_IDENT_PART})*"
 DECL_START_RE = re.compile(
     r"^(?P<indent>[ \t]*)"
     r"(?:(?:@\[[^\]]*\]\s+)*)"
     r"(?:(?P<vis>private|protected)\s+)?"
     r"(?:(?P<mods>(?:noncomputable|partial|unsafe|scoped|local)\s+)*)"
-    r"(?P<kind>theorem|lemma|def|abbrev|structure|class|inductive|axiom|opaque)\s+"
-    r"(?P<name>[A-Za-z_][A-Za-z0-9_.']*)"
+    r"(?P<kind>theorem|lemma|def|abbrev|structure|class|inductive|axiom|opaque|instance)"
+    rf"(?:\s+(?P<name>{_QUAL_IDENT}))?"
+    r"(?=\s|$|[:({\[⦃])"
 )
-NAMESPACE_RE = re.compile(r"^[ \t]*namespace\s+([A-Za-z_][A-Za-z0-9_.']*)\s*$")
-SECTION_RE = re.compile(r"^[ \t]*section(?:\s+([A-Za-z_][A-Za-z0-9_.']*))?\s*$")
-END_RE = re.compile(r"^[ \t]*end(?:\s+([A-Za-z_][A-Za-z0-9_.']*))?\s*$")
+NAMESPACE_RE = re.compile(rf"^[ \t]*namespace\s+({_QUAL_IDENT})\s*$")
+SECTION_RE = re.compile(rf"^[ \t]*section(?:\s+({_QUAL_IDENT}))?\s*$")
+END_RE = re.compile(rf"^[ \t]*end(?:\s+({_QUAL_IDENT}))?\s*$")
+_CHAR_LIT_RE = re.compile(r"^'(?:[^'\\\n]|\\(?:[nrt\"'\\]|x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}))'")
+_IDENT_CHAR_RE = re.compile(r"[A-Za-z0-9_'\u0080-\uffff]")
 
 SORRY_RE = re.compile(r"(?<!\.)\b(?:sorry|admit)\b")
 NATIVE_DECIDE_RE = re.compile(r"(?<!\.)\b(?:native_decide|bv_decide|ofReduceBool|ofReduceNat|trustCompiler)\b")
@@ -49,13 +54,14 @@ SKIP_DIRS = frozenset(
 class DeclInfo:
     full_name: str
     short_name: str
-    kind: str  # theorem | lemma | def | abbrev | structure | class | inductive | axiom | opaque
+    kind: str  # theorem | lemma | def | abbrev | structure | class | inductive | axiom | opaque | instance
     visibility: str  # public | private | protected
     module: str
     package: str
     line: int
     end_line: int
     signature: str
+    body: str = ""
     docstring: str = ""
     has_sorry: bool = False
     nat_sub_risk: bool = False
@@ -71,6 +77,7 @@ class DeclInfo:
             "line": self.line,
             "end_line": self.end_line,
             "signature": self.signature,
+            "body": self.body,
             "docstring": self.docstring,
             "has_sorry": self.has_sorry,
             "nat_sub_risk": self.nat_sub_risk,
@@ -121,7 +128,7 @@ class DiscoveredLayout:
 
 
 def strip_lean_comments_and_extract_docstrings(text: str) -> tuple[str, dict[int, str]]:
-    """Strip nested `/- ... -/` and `-- ...` comments preserving line numbers, while capturing `/-- ... -/` docstrings.
+    """Strip nested `/- ... -/` and `-- ...` comments and mask string/char literals preserving line numbers.
 
     Returns (cleaned_text_same_line_count, {docstring_end_line_1based: docstring_body}).
     """
@@ -135,23 +142,40 @@ def strip_lean_comments_and_extract_docstrings(text: str) -> tuple[str, dict[int
     while i < n:
         ch = text[i]
         if in_str:
-            out.append(ch)
             if ch == "\\" and i + 1 < n:
-                out.append(text[i + 1])
-                if text[i + 1] == "\n":
+                nxt = text[i + 1]
+                out.append(" ")
+                if nxt == "\n":
+                    out.append("\n")
                     line += 1
+                else:
+                    out.append(" ")
                 i += 2
                 continue
             if ch == '"':
                 in_str = False
+                out.append('"')
             elif ch == "\n":
+                out.append("\n")
                 line += 1
+            else:
+                # Mask string literal body so tokens like `"sorry"` never trigger static code red flags
+                out.append(" ")
             i += 1
             continue
 
+        # Character literal (e.g. `'"'`, `'\n'`, `'a'`), avoiding identifier primes like `foo'`
+        if ch == "'" and (i == 0 or not _IDENT_CHAR_RE.match(text[i - 1])):
+            m_char = _CHAR_LIT_RE.match(text[i : i + 10])
+            if m_char:
+                span = m_char.end()
+                out.append("'" + " " * max(0, span - 2) + "'")
+                i += span
+                continue
+
         if ch == '"':
             in_str = True
-            out.append(ch)
+            out.append('"')
             i += 1
             continue
 
@@ -201,6 +225,32 @@ def strip_lean_comments_and_extract_docstrings(text: str) -> tuple[str, dict[int
         i += 1
 
     return "".join(out), docstrings
+
+
+def _extract_definition_body(raw_lines: list[str], clean_lines: list[str], start_idx: int, end_idx: int, limit: int = 6000) -> str:
+    """Extract the full source body of a definition/structure/inductive/axiom (preserving RHS and fields)."""
+    # Trim trailing scope directives / blank lines / attributes belonging to the next declaration
+    hi = end_idx
+    while hi > start_idx + 1:
+        c = clean_lines[hi - 1].strip()
+        if (
+            c == ""
+            or END_RE.match(clean_lines[hi - 1])
+            or NAMESPACE_RE.match(clean_lines[hi - 1])
+            or SECTION_RE.match(clean_lines[hi - 1])
+            or c.startswith("@[")
+            or c.startswith("open ")
+            or c.startswith("variable ")
+            or c.startswith("universe ")
+            or c.startswith("set_option ")
+        ):
+            hi -= 1
+            continue
+        break
+    snippet = "\n".join(raw_lines[start_idx:hi]).strip()
+    if len(snippet) > limit:
+        snippet = snippet[: limit - 24].rstrip() + "\n-- ... (truncated)"
+    return snippet
 
 
 def _extract_signature(clean_lines: list[str], start_idx: int, end_idx: int) -> str:
@@ -276,32 +326,54 @@ def scan_lean_module(module: str, package: str, abs_path: Path, lean_root: Path)
     for idx, line in enumerate(clean_lines):
         m_ns = NAMESPACE_RE.match(line)
         if m_ns:
-            scope_stack.append(("namespace", m_ns.group(1)))
+            for seg in m_ns.group(1).split("."):
+                if seg:
+                    scope_stack.append(("namespace", seg))
             continue
         m_sec = SECTION_RE.match(line)
         if m_sec:
-            scope_stack.append(("section", m_sec.group(1) or ""))
+            sec_name = m_sec.group(1) or ""
+            if sec_name:
+                for seg in sec_name.split("."):
+                    if seg:
+                        scope_stack.append(("section", seg))
+            else:
+                scope_stack.append(("section", ""))
             continue
         m_end = END_RE.match(line)
         if m_end:
             target = m_end.group(1) or ""
             if target:
-                for pos in range(len(scope_stack) - 1, -1, -1):
-                    if scope_stack[pos][1] == target or scope_stack[pos][1].endswith("." + target):
-                        del scope_stack[pos]
-                        break
+                # Lean 4 `end A.B` closes `B` then `A` (preserving outer namespaces when `end B` closes only `B`).
+                for seg in reversed([s for s in target.split(".") if s]):
+                    for pos in range(len(scope_stack) - 1, -1, -1):
+                        if scope_stack[pos][1] == seg:
+                            del scope_stack[pos]
+                            break
             elif scope_stack:
                 scope_stack.pop()
             continue
 
         m_decl = DECL_START_RE.match(line)
-        if m_decl and len(m_decl.group("indent")) == 0:
+        if m_decl:
             kind = m_decl.group("kind")
             vis = m_decl.group("vis") or "public"
-            short = m_decl.group("name")
+            raw_name = m_decl.group("name") or ""
+            if kind == "instance":
+                # Anonymous `instance : Foo` has no explicit name token (or matched a keyword/binder)
+                if not raw_name or raw_name in ("where", "by", "fun", "match"):
+                    short = f"<instance@{idx + 1}>"
+                else:
+                    short = raw_name
+            else:
+                if not raw_name:
+                    continue
+                short = raw_name
             ns = current_ns()
             if short.startswith("_root_."):
                 full = short.removeprefix("_root_.")
+            elif short.startswith("<instance@"):
+                full = f"{ns}.{short}" if ns else short
             elif ns:
                 full = f"{ns}.{short}"
             else:
@@ -323,10 +395,12 @@ def scan_lean_module(module: str, package: str, abs_path: Path, lean_root: Path)
             raw_decls.append((idx, kind, vis, short, full, doc))
 
     declarations: list[DeclInfo] = []
+    def_like_kinds = {"def", "abbrev", "structure", "class", "inductive", "axiom", "opaque"}
     for pos, (start_idx, kind, vis, short, full, doc) in enumerate(raw_decls):
         end_idx = raw_decls[pos + 1][0] if pos + 1 < len(raw_decls) else len(clean_lines)
         body_slice = "\n".join(clean_lines[start_idx:end_idx])
         sig = _extract_signature(clean_lines, start_idx, end_idx)
+        body_src = _extract_definition_body(lines, clean_lines, start_idx, end_idx) if kind in def_like_kinds else ""
         decl_has_sorry = bool(SORRY_RE.search(body_slice))
         nat_risk = kind in ("theorem", "lemma") and _check_nat_sub_risk(sig)
         declarations.append(
@@ -340,6 +414,7 @@ def scan_lean_module(module: str, package: str, abs_path: Path, lean_root: Path)
                 line=start_idx + 1,
                 end_line=end_idx,
                 signature=sig,
+                body=body_src,
                 docstring=doc,
                 has_sorry=decl_has_sorry,
                 nat_sub_risk=nat_risk,
@@ -396,7 +471,7 @@ def scan_lean_module(module: str, package: str, abs_path: Path, lean_root: Path)
 
 
 def _parse_lakefile_libs(lake_dir: Path) -> tuple[list[str], Path | None]:
-    """Parse [[lean_lib]] names and optional srcDir from lakefile.toml or lakefile.lean without external deps."""
+    """Parse [[lean_lib]] names and optional top-level srcDir from lakefile.toml or lakefile.lean."""
     toml_path = lake_dir / "lakefile.toml"
     lean_path = lake_dir / "lakefile.lean"
     libs: list[str] = []
@@ -404,26 +479,62 @@ def _parse_lakefile_libs(lake_dir: Path) -> tuple[list[str], Path | None]:
 
     if toml_path.is_file():
         text = toml_path.read_text(encoding="utf-8", errors="replace")
-        # Check top-level srcDir
-        m_src = re.search(r'(?m)^\s*srcDir\s*=\s*"([^"]+)"', text)
-        if m_src:
-            cand = (lake_dir / m_src.group(1)).resolve()
-            if cand.is_dir():
-                src_dir = cand
-        # Parse [[lean_lib]] blocks
-        blocks = re.split(r"(?m)^\s*\[\[", text)
-        for blk in blocks[1:]:
-            if not blk.startswith("lean_lib]]"):
-                continue
-            m_name = re.search(r'(?m)^\s*name\s*=\s*"([^"]+)"', blk)
-            if m_name:
-                libs.append(m_name.group(1).strip())
-            m_roots = re.search(r'(?m)^\s*roots\s*=\s*\[([^\]]*)\]', blk)
-            if m_roots:
-                for rm in re.finditer(r'"([^"]+)"', m_roots.group(1)):
-                    r = rm.group(1).strip().split(".")[0]
-                    if r and r not in libs:
-                        libs.append(r)
+        parsed_toml: dict[str, Any] | None = None
+        try:
+            import tomllib  # Python 3.11+
+
+            parsed_toml = tomllib.loads(text)
+        except Exception:
+            parsed_toml = None
+
+        if isinstance(parsed_toml, dict):
+            top_src = parsed_toml.get("srcDir")
+            if isinstance(top_src, str) and top_src.strip():
+                cand = (lake_dir / top_src.strip()).resolve()
+                if cand.is_dir():
+                    src_dir = cand
+            lean_libs = parsed_toml.get("lean_lib")
+            if isinstance(lean_libs, list):
+                for entry in lean_libs:
+                    if not isinstance(entry, dict):
+                        continue
+                    nm = str(entry.get("name", "")).strip()
+                    if nm and nm not in libs:
+                        libs.append(nm)
+                    roots = entry.get("roots")
+                    if isinstance(roots, list):
+                        for rv in roots:
+                            r = str(rv).strip().split(".")[0]
+                            if r and r not in libs:
+                                libs.append(r)
+        else:
+            # Python 3.10 zero-dep fallback: strip line comments, parse top-level srcDir before first table header
+            no_comments = re.sub(r"(?m)#[^\n]*$", "", text)
+            first_hdr = re.search(r"(?m)^\s*\[", no_comments)
+            top_section = no_comments[: first_hdr.start()] if first_hdr else no_comments
+            m_src = re.search(r"""(?m)^\s*srcDir\s*=\s*["']([^"']+)["']""", top_section)
+            if m_src:
+                cand = (lake_dir / m_src.group(1)).resolve()
+                if cand.is_dir():
+                    src_dir = cand
+            blocks = re.split(r"(?m)^\s*\[\[", no_comments)
+            for blk in blocks[1:]:
+                if not blk.startswith("lean_lib]]"):
+                    continue
+                # Stop at any subsequent table header inside or after the block
+                sub_hdr = re.search(r"(?m)^\s*\[", blk[len("lean_lib]]") :])
+                body = blk[: len("lean_lib]]") + sub_hdr.start()] if sub_hdr else blk
+                m_name = re.search(r"""(?m)^\s*name\s*=\s*["']([^"']+)["']""", body)
+                if m_name:
+                    nm = m_name.group(1).strip()
+                    if nm and nm not in libs:
+                        libs.append(nm)
+                m_roots = re.search(r"(?s)^\s*roots\s*=\s*\[([^\]]*)\]", body, re.M)
+                if m_roots:
+                    for rm in re.finditer(r"""["']([^"']+)["']""", m_roots.group(1)):
+                        r = rm.group(1).strip().split(".")[0]
+                        if r and r not in libs:
+                            libs.append(r)
     elif lean_path.is_file():
         text = lean_path.read_text(encoding="utf-8", errors="replace")
         for m in re.finditer(r"(?m)^\s*lean_lib\s+«?([A-Za-z_][A-Za-z0-9_]*)»?", text):

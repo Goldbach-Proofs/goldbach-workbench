@@ -1,14 +1,17 @@
-"""Pure-Lean parallel DAG compiler with content-addressed .olean cache and adaptive OOM backoff.
+"""Pure-Lean dynamic in-degree parallel DAG compiler with content-addressed cache & AIMD OOM backoff.
 
 Designed for non-root Linux workstations and WSL2: zero Docker, zero systemd requirement,
-zero pip dependencies. Uses Linux `os.wait4` for accurate kernel peak RSS measurement.
+zero pip dependencies. Uses Linux `os.wait4` for accurate child peak RSS measurement and
+atomic per-module artifact publishing with provenance `.meta.json`.
 """
 from __future__ import annotations
 
 import concurrent.futures
+import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
 import threading
@@ -18,7 +21,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .config import WorkbenchConfig, discover_base_olean_dirs
+from .config import WorkbenchConfig, discover_base_olean_dirs, now_iso
 from .merger import WorkspaceGraph
 
 DEFAULT_OOM_LADDER: tuple[tuple[int, int], ...] = (
@@ -75,6 +78,7 @@ class DagBuildSummary:
     wall_s: float
     peak_rss_mb: float
     backoff_steps: int
+    stepup_steps: int = 0
     results: dict[str, ModuleBuildResult] = field(default_factory=dict)
     error_summary: str = ""
 
@@ -88,13 +92,14 @@ class DagBuildSummary:
             "wall_s": round(self.wall_s, 3),
             "peak_rss_mb": round(self.peak_rss_mb, 2),
             "backoff_steps": self.backoff_steps,
+            "stepup_steps": self.stepup_steps,
             "error_summary": self.error_summary,
             "results": {k: v.to_dict() for k, v in self.results.items()},
         }
 
 
 class LocalArtifactCache:
-    """Content-addressed .olean + .ilean cache with atomic writes and 0ms hardlink materialization."""
+    """Content-addressed .olean (+ optional .server/.private/.ilean) cache with atomic writes & 0ms hardlinks."""
 
     def __init__(self, cache_dir: Path) -> None:
         self.olean_dir = cache_dir / "olean"
@@ -109,6 +114,12 @@ class LocalArtifactCache:
                 os.utime(p, None)
             except OSError:
                 pass
+            return p
+        return None
+
+    def get_olean_part(self, cache_key: str, ext: str) -> Path | None:
+        p = self.olean_dir / f"{cache_key}.olean.{ext}"
+        if p.is_file() and not p.is_symlink():
             return p
         return None
 
@@ -136,23 +147,71 @@ class LocalArtifactCache:
 
     def store(self, cache_key: str, olean_src: Path, ilean_src: Path | None = None) -> None:
         self.put_file(self.olean_dir, f"{cache_key}.olean", olean_src)
+        for ext in ("server", "private"):
+            part = Path(str(olean_src) + f".{ext}")
+            if part.is_file():
+                self.put_file(self.olean_dir, f"{cache_key}.olean.{ext}", part)
         if ilean_src is not None and ilean_src.is_file():
             self.put_file(self.ilean_dir, f"{cache_key}.ilean", ilean_src)
 
     @staticmethod
     def link_or_copy(src: Path, dst: Path) -> None:
         dst.parent.mkdir(parents=True, exist_ok=True)
-        if dst.exists() or dst.is_symlink():
-            dst.unlink()
+        fd, tmp_name = tempfile.mkstemp(dir=dst.parent, prefix=".link-")
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        tmp_path.unlink(missing_ok=True)
         try:
-            os.link(src, dst)
-        except OSError:
-            shutil.copyfile(src, dst)
+            try:
+                os.link(src, tmp_path)
+            except OSError:
+                shutil.copyfile(src, tmp_path)
+            os.replace(tmp_path, dst)
+        finally:
+            tmp_path.unlink(missing_ok=True)
 
 
-def build_effective_ladder(max_parallel: int, max_cpus: int | None = None) -> list[tuple[int, int]]:
+def _write_olean_meta(
+    out_olean: Path,
+    *,
+    module: str,
+    source_sha256: str,
+    source_fingerprint: str,
+    cache_key: str,
+    strict_options: bool,
+    base_snapshot_id: str,
+    toolchain: str,
+) -> None:
+    meta_path = out_olean.with_suffix(".meta.json")
+    meta_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "module": module,
+        "source_sha256": source_sha256,
+        "source_fingerprint": source_fingerprint,
+        "cache_key": cache_key,
+        "strict_options": strict_options,
+        "base_snapshot_id": base_snapshot_id,
+        "toolchain": toolchain,
+        "built_at": now_iso(),
+    }
+    fd, tmp_name = tempfile.mkstemp(dir=meta_path.parent, prefix=".meta-", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(payload, indent=2) + "\n")
+        os.replace(tmp_path, meta_path)
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
+def build_effective_ladder(
+    max_parallel: int,
+    max_cpus: int | None = None,
+    memory_limit_mb: int | None = None,
+) -> list[tuple[int, int]]:
     cpu_cap = max(1, max_cpus or os.cpu_count() or 4)
-    job_cap = max(1, min(max_parallel, cpu_cap))
+    mem_cap_jobs = max(1, memory_limit_mb // 6144) if (memory_limit_mb and memory_limit_mb > 0) else cpu_cap
+    job_cap = max(1, min(max_parallel, cpu_cap, mem_cap_jobs))
     out: list[tuple[int, int]] = []
     seen: set[tuple[int, int]] = set()
     for j, t in DEFAULT_OOM_LADDER:
@@ -201,31 +260,62 @@ def extract_lean_error_diag(combined: str, returncode: int, limit: int = 2400) -
     return "\n".join(selected) if selected else combined[-limit:]
 
 
+def _kill_proc_group(proc: subprocess.Popen[Any]) -> None:
+    if os.name == "posix":
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+            return
+        except OSError:
+            pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
+
+
 def _run_process_with_rusage(
     cmd: list[str],
     *,
     cwd: Path,
     env: dict[str, str],
     timeout_s: float,
-    cancel_event: threading.Event | None = None,
-) -> tuple[int, str, str, float, float, bool]:
+    cancel_events: tuple[threading.Event, ...] = (),
+) -> tuple[int, str, str, float, float, bool, bool]:
     """Run subprocess on Linux and capture exact child peak RSS via os.wait4 (zero external deps)."""
     t0 = time.monotonic()
     with tempfile.TemporaryFile() as out_f, tempfile.TemporaryFile() as err_f:
-        proc = subprocess.Popen(cmd, cwd=str(cwd), env=env, stdout=out_f, stderr=err_f)
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(cwd),
+            env=env,
+            stdout=out_f,
+            stderr=err_f,
+            start_new_session=(os.name == "posix"),
+        )
         timed_out = False
+        cancelled = False
+        killed_once = False
         peak_rss_mb = 0.0
         returncode = -1
         deadline = t0 + timeout_s
 
         while True:
-            if cancel_event is not None and cancel_event.is_set():
-                proc.kill()
-            if time.monotonic() > deadline:
-                timed_out = True
-                proc.kill()
+            if not killed_once:
+                if any(ev.is_set() for ev in cancel_events):
+                    cancelled = True
+                    killed_once = True
+                    _kill_proc_group(proc)
+                elif time.monotonic() > deadline:
+                    timed_out = True
+                    killed_once = True
+                    _kill_proc_group(proc)
+
             if hasattr(os, "wait4"):
-                pid, status, rusage = os.wait4(proc.pid, os.WNOHANG)
+                try:
+                    pid, status, rusage = os.wait4(proc.pid, os.WNOHANG)
+                except ChildProcessError:
+                    returncode = proc.poll() if proc.returncode is not None else -1
+                    break
                 if pid == proc.pid:
                     if os.WIFEXITED(status):
                         returncode = os.WEXITSTATUS(status)
@@ -249,7 +339,7 @@ def _run_process_with_rusage(
         stdout = out_f.read().decode("utf-8", errors="replace")
         stderr = err_f.read().decode("utf-8", errors="replace")
         wall_s = time.monotonic() - t0
-        return returncode, stdout, stderr, wall_s, peak_rss_mb, timed_out
+        return returncode, stdout, stderr, wall_s, peak_rss_mb, timed_out, cancelled
 
 
 def compile_workspace_dag(
@@ -264,7 +354,7 @@ def compile_workspace_dag(
     log_fn: Callable[[str], None] | None = None,
     cancel_event: threading.Event | None = None,
 ) -> DagBuildSummary:
-    """Compile target modules (and their transitive workspace dependencies) in topological parallel waves."""
+    """Compile target modules (and transitive workspace deps) via dynamic in-degree parallel DAG scheduler."""
     t_start = time.monotonic()
     emit = log_fn or (lambda _msg: None)
 
@@ -281,7 +371,37 @@ def compile_workspace_dag(
             error_summary=f"Cyclic import detected: {' -> '.join(graph.cycle)}",
         )
 
-    if target_modules:
+    if graph.collisions:
+        msg = "Duplicate module collision across packages: " + "; ".join(graph.collisions[:8])
+        emit(f"[ERROR] {msg}")
+        return DagBuildSummary(
+            ok=False,
+            total_modules=0,
+            compiled_count=0,
+            cache_hits=0,
+            failed_count=len(graph.collisions),
+            wall_s=0.0,
+            peak_rss_mb=0.0,
+            backoff_steps=0,
+            error_summary=msg,
+        )
+
+    if target_modules is not None:
+        unknown = [m for m in target_modules if m not in graph.modules]
+        if unknown:
+            msg = f"Unknown target module(s): {', '.join(unknown)}"
+            emit(f"[ERROR] {msg}")
+            return DagBuildSummary(
+                ok=False,
+                total_modules=0,
+                compiled_count=0,
+                cache_hits=0,
+                failed_count=len(unknown),
+                wall_s=0.0,
+                peak_rss_mb=0.0,
+                backoff_steps=0,
+                error_summary=msg,
+            )
         build_list = graph.transitive_closure(target_modules)
     else:
         build_list = list(graph.topo_order)
@@ -324,27 +444,53 @@ def compile_workspace_dag(
     base_dirs = discover_base_olean_dirs(cfg.base_lean_dir, cfg.lean_bin)
     lean_path = os.pathsep.join([str(cfg.olean_dir.resolve()), *(str(d) for d in base_dirs)])
 
+    # Parameterize content-addressed cache keys by `strict_options` so non-strict artifacts never poison strict builds
+    mode_cache_keys = graph.compute_cache_keys(
+        cfg.base_snapshot_id,
+        cfg.toolchain,
+        strict_options=strict_options,
+    )
+
     pkg_lean_roots = {p.name: Path(p.lean_root).resolve() for p in cfg.packages}
     results: dict[str, ModuleBuildResult] = {}
     cache_hits = 0
     compiled_count = 0
     peak_rss_mb = 0.0
     backoff_steps = 0
+    stepup_steps = 0
 
-    # Phase 1: materialize content-addressed cache hits in 0ms
+    # Phase 1: materialize content-addressed cache hits in 0ms (with atomic links + provenance .meta.json)
     to_compile: set[str] = set()
     for mod in build_list:
         sm = graph.modules[mod]
-        ck = graph.cache_keys[mod]
+        ck = mode_cache_keys[mod]
+        fp = graph.source_fingerprints.get(mod, "")
         rel = Path(*mod.split("."))
         out_olean = cfg.olean_dir / rel.with_suffix(".olean")
         out_ilean = cfg.olean_dir / rel.with_suffix(".ilean")
         cached_olean = None if force else cache.get_olean(ck)
         if cached_olean is not None:
             cache.link_or_copy(cached_olean, out_olean)
+            for ext in ("server", "private"):
+                part_dst = Path(str(out_olean) + f".{ext}")
+                cached_part = cache.get_olean_part(ck, ext)
+                if cached_part is not None:
+                    cache.link_or_copy(cached_part, part_dst)
+                else:
+                    part_dst.unlink(missing_ok=True)
             cached_ilean = cache.get_ilean(ck)
             if cached_ilean is not None:
                 cache.link_or_copy(cached_ilean, out_ilean)
+            _write_olean_meta(
+                out_olean,
+                module=mod,
+                source_sha256=sm.source_sha256,
+                source_fingerprint=fp,
+                cache_key=ck,
+                strict_options=strict_options,
+                base_snapshot_id=cfg.base_snapshot_id,
+                toolchain=cfg.toolchain,
+            )
             size = out_olean.stat().st_size
             results[mod] = ModuleBuildResult(
                 module=mod,
@@ -362,7 +508,7 @@ def compile_workspace_dag(
         else:
             to_compile.add(mod)
 
-    # Phase 2: dynamic in-degree parallel compilation with adaptive OOM backoff
+    # Phase 2: true dynamic in-degree parallel compilation with AIMD OOM backoff & step-up
     if to_compile:
         in_degree: dict[str, int] = {}
         dependents: dict[str, list[str]] = {m: [] for m in to_compile}
@@ -374,7 +520,8 @@ def compile_workspace_dag(
 
         ready = sorted(m for m, deg in in_degree.items() if deg == 0)
         eff_max_p = max_parallel if max_parallel is not None else cfg.max_parallel
-        ladder = build_effective_ladder(eff_max_p)
+        mem_cap_arg = None if max_parallel is not None else cfg.memory_limit_mb
+        ladder = build_effective_ladder(eff_max_p, memory_limit_mb=mem_cap_arg)
         rung_idx = 0
         hard_error = ""
 
@@ -382,10 +529,11 @@ def compile_workspace_dag(
             mod: str,
             lean_threads: int,
             per_proc_mem_mb: int,
-            wave_cancel: threading.Event,
+            step_cancel: threading.Event,
         ) -> tuple[ModuleBuildResult, bool]:
             sm = graph.modules[mod]
-            ck = graph.cache_keys[mod]
+            ck = mode_cache_keys[mod]
+            fp = graph.source_fingerprints.get(mod, "")
             rel = Path(*mod.split("."))
             out_olean = cfg.olean_dir / rel.with_suffix(".olean")
             out_ilean = cfg.olean_dir / rel.with_suffix(".ilean")
@@ -399,112 +547,149 @@ def compile_workspace_dag(
             toolchain_bin = str(Path(cfg.lean_bin).resolve().parent)
             env["PATH"] = toolchain_bin + os.pathsep + env.get("PATH", "")
 
-            cmd = [
-                cfg.lean_bin,
-                f"-j{lean_threads}",
-                "--tstack=400000",
-                f"--root={lean_root}",
-            ]
-            if per_proc_mem_mb > 0:
-                cmd.append(f"-M{per_proc_mem_mb}")
-            if strict_options:
-                cmd.extend(["-DautoImplicit=false", "-DrelaxedAutoImplicit=false"])
-            cmd.extend(["-o", str(out_olean), "-i", str(out_ilean), str(sm.abs_path)])
+            ev_list = (step_cancel, cancel_event) if cancel_event is not None else (step_cancel,)
 
-            effective_cancel = wave_cancel
-            rc, stdout, stderr, wall_s, rss_mb, timed_out = _run_process_with_rusage(
-                cmd,
-                cwd=lean_root,
-                env=env,
-                timeout_s=per_module_timeout_s,
-                cancel_event=effective_cancel,
-            )
-            if wave_cancel.is_set() and rc != 0:
-                out_olean.unlink(missing_ok=True)
-                out_ilean.unlink(missing_ok=True)
-                return (
-                    ModuleBuildResult(
-                        module=mod,
-                        package=sm.package,
-                        cache_key=ck,
-                        ok=False,
-                        wall_s=wall_s,
-                        peak_rss_mb=rss_mb,
-                        error_code="aborted",
-                        diagnostic="Aborted after sibling failure or OOM backoff",
-                    ),
-                    False,
-                )
-            combined = "\n".join(s for s in (stdout.strip(), stderr.strip()) if s)
-            is_oom = (rc in (-9, 137)) or (rc != 0 and bool(_OOM_TEXT_RE.search(combined)))
+            with tempfile.TemporaryDirectory(dir=out_olean.parent, prefix=".build-") as btmp:
+                btmp_dir = Path(btmp)
+                tmp_olean = btmp_dir / out_olean.name
+                tmp_ilean = btmp_dir / out_ilean.name
 
-            if timed_out:
-                out_olean.unlink(missing_ok=True)
-                out_ilean.unlink(missing_ok=True)
-                return (
-                    ModuleBuildResult(
-                        module=mod,
-                        package=sm.package,
-                        cache_key=ck,
-                        ok=False,
-                        wall_s=wall_s,
-                        peak_rss_mb=rss_mb,
-                        error_code="compile_timeout",
-                        diagnostic=f"Timed out after {per_module_timeout_s:.0f}s",
-                    ),
-                    False,
+                cmd = [
+                    cfg.lean_bin,
+                    f"-j{lean_threads}",
+                    "--tstack=400000",
+                    f"--root={lean_root}",
+                ]
+                if per_proc_mem_mb > 0:
+                    cmd.append(f"-M{per_proc_mem_mb}")
+                if strict_options:
+                    cmd.extend(["-DautoImplicit=false", "-DrelaxedAutoImplicit=false"])
+                cmd.extend(["-o", str(tmp_olean), "-i", str(tmp_ilean), str(sm.abs_path)])
+
+                rc, stdout, stderr, wall_s, rss_mb, timed_out, was_cancelled = _run_process_with_rusage(
+                    cmd,
+                    cwd=lean_root,
+                    env=env,
+                    timeout_s=per_module_timeout_s,
+                    cancel_events=ev_list,
                 )
 
-            if is_oom:
-                out_olean.unlink(missing_ok=True)
-                out_ilean.unlink(missing_ok=True)
-                return (
-                    ModuleBuildResult(
-                        module=mod,
-                        package=sm.package,
-                        cache_key=ck,
-                        ok=False,
-                        wall_s=wall_s,
-                        peak_rss_mb=rss_mb,
-                        error_code="oom_killed",
-                        diagnostic=extract_lean_error_diag(combined, rc),
-                    ),
-                    True,
-                )
+                if cancel_event is not None and cancel_event.is_set() and rc != 0:
+                    return (
+                        ModuleBuildResult(
+                            module=mod,
+                            package=sm.package,
+                            cache_key=ck,
+                            ok=False,
+                            wall_s=wall_s,
+                            peak_rss_mb=rss_mb,
+                            error_code="cancelled",
+                            diagnostic="Build cancelled by user",
+                        ),
+                        False,
+                    )
 
-            if rc != 0 or not out_olean.is_file():
-                out_olean.unlink(missing_ok=True)
-                out_ilean.unlink(missing_ok=True)
-                return (
-                    ModuleBuildResult(
-                        module=mod,
-                        package=sm.package,
-                        cache_key=ck,
-                        ok=False,
-                        wall_s=wall_s,
-                        peak_rss_mb=rss_mb,
-                        error_code="compile_error",
-                        diagnostic=extract_lean_error_diag(combined, rc),
-                    ),
-                    False,
-                )
+                if (was_cancelled or step_cancel.is_set()) and rc != 0:
+                    return (
+                        ModuleBuildResult(
+                            module=mod,
+                            package=sm.package,
+                            cache_key=ck,
+                            ok=False,
+                            wall_s=wall_s,
+                            peak_rss_mb=rss_mb,
+                            error_code="aborted",
+                            diagnostic="Aborted after sibling failure or OOM backoff",
+                        ),
+                        False,
+                    )
 
-            cache.store(ck, out_olean, out_ilean if out_ilean.is_file() else None)
-            size = out_olean.stat().st_size
-            return (
-                ModuleBuildResult(
+                combined = "\n".join(s for s in (stdout.strip(), stderr.strip()) if s)
+                is_oom = (rc in (-9, 137)) or (rc != 0 and bool(_OOM_TEXT_RE.search(combined)))
+
+                if timed_out:
+                    return (
+                        ModuleBuildResult(
+                            module=mod,
+                            package=sm.package,
+                            cache_key=ck,
+                            ok=False,
+                            wall_s=wall_s,
+                            peak_rss_mb=rss_mb,
+                            error_code="compile_timeout",
+                            diagnostic=f"Timed out after {per_module_timeout_s:.0f}s",
+                        ),
+                        False,
+                    )
+
+                if is_oom:
+                    return (
+                        ModuleBuildResult(
+                            module=mod,
+                            package=sm.package,
+                            cache_key=ck,
+                            ok=False,
+                            wall_s=wall_s,
+                            peak_rss_mb=rss_mb,
+                            error_code="oom_killed",
+                            diagnostic=extract_lean_error_diag(combined, rc),
+                        ),
+                        True,
+                    )
+
+                if rc != 0 or not tmp_olean.is_file():
+                    return (
+                        ModuleBuildResult(
+                            module=mod,
+                            package=sm.package,
+                            cache_key=ck,
+                            ok=False,
+                            wall_s=wall_s,
+                            peak_rss_mb=rss_mb,
+                            error_code="compile_error",
+                            diagnostic=extract_lean_error_diag(combined, rc),
+                        ),
+                        False,
+                    )
+
+                # Atomically publish compiled artifacts from temp dir into .wb/olean
+                for ext in ("server", "private"):
+                    tmp_part = Path(str(tmp_olean) + f".{ext}")
+                    dst_part = Path(str(out_olean) + f".{ext}")
+                    if tmp_part.is_file():
+                        os.replace(tmp_part, dst_part)
+                    else:
+                        dst_part.unlink(missing_ok=True)
+                os.replace(tmp_olean, out_olean)
+                if tmp_ilean.is_file():
+                    os.replace(tmp_ilean, out_ilean)
+
+                cache.store(ck, out_olean, out_ilean if out_ilean.is_file() else None)
+                _write_olean_meta(
+                    out_olean,
                     module=mod,
-                    package=sm.package,
+                    source_sha256=sm.source_sha256,
+                    source_fingerprint=fp,
                     cache_key=ck,
-                    ok=True,
-                    cache_hit=False,
-                    wall_s=wall_s,
-                    peak_rss_mb=rss_mb,
-                    olean_bytes=size,
-                    olean_path=str(out_olean),
-                ),
-                False,
-            )
+                    strict_options=strict_options,
+                    base_snapshot_id=cfg.base_snapshot_id,
+                    toolchain=cfg.toolchain,
+                )
+                size = out_olean.stat().st_size
+                return (
+                    ModuleBuildResult(
+                        module=mod,
+                        package=sm.package,
+                        cache_key=ck,
+                        ok=True,
+                        cache_hit=False,
+                        wall_s=wall_s,
+                        peak_rss_mb=rss_mb,
+                        olean_bytes=size,
+                        olean_path=str(out_olean),
+                    ),
+                    False,
+                )
 
         while ready and not hard_error:
             if cancel_event is not None and cancel_event.is_set():
@@ -512,72 +697,104 @@ def compile_workspace_dag(
                 break
 
             req_j, req_t = ladder[rung_idx]
-            wave = ready[:req_j]
-            ready = ready[req_j:]
-            per_proc_mem = max(2048, cfg.memory_limit_mb // max(1, len(wave)))
-            wave_oom_mods: list[str] = []
-            wave_aborted_mods: list[str] = []
-            wave_cancel = threading.Event()
-            if cancel_event is not None and cancel_event.is_set():
-                wave_cancel.set()
+            remaining_unbuilt = len(to_compile) - compiled_count
+            eff_j = max(1, min(req_j, remaining_unbuilt))
+            # Never starve Lean below 4 GiB when total budget >= 4 GiB
+            per_proc_mem = max(min(4096, cfg.memory_limit_mb), cfg.memory_limit_mb // max(1, eff_j))
+            step_cancel = threading.Event()
+            step_oom_mods: list[str] = []
+            step_aborted_mods: list[str] = []
+            step_up_pending = False
 
-            if len(wave) == 1:
-                res, is_oom = compile_one(wave[0], req_t, per_proc_mem, wave_cancel)
-                wave_results = [(res, is_oom)]
-            else:
-                wave_results = []
-                with concurrent.futures.ThreadPoolExecutor(max_workers=len(wave)) as ex:
-                    futs = {ex.submit(compile_one, m, req_t, per_proc_mem, wave_cancel): m for m in wave}
-                    for fut in concurrent.futures.as_completed(futs):
-                        res_item = fut.result()
-                        wave_results.append(res_item)
-                        r_obj, r_oom = res_item
-                        if not r_obj.ok and r_obj.error_code != "aborted":
-                            wave_cancel.set()
+            with concurrent.futures.ThreadPoolExecutor(max_workers=eff_j) as ex:
+                in_flight: dict[concurrent.futures.Future[tuple[ModuleBuildResult, bool]], str] = {}
 
-            for res, is_oom in wave_results:
-                peak_rss_mb = max(peak_rss_mb, res.peak_rss_mb)
-                if res.ok:
-                    results[res.module] = res
-                    compiled_count += 1
-                    emit(
-                        f"[BUILD] OK {res.module} ({len(wave)}j/{req_t}t) "
-                        f"wall={res.wall_s:.2f}s peak={res.peak_rss_mb:.0f}MiB "
-                        f"olean={res.olean_bytes / 1024:.1f}KiB"
+                def _drain_completed(done_futs: set[concurrent.futures.Future[tuple[ModuleBuildResult, bool]]]) -> None:
+                    nonlocal compiled_count, peak_rss_mb, hard_error, step_up_pending
+                    for fut in done_futs:
+                        in_flight.pop(fut, None)
+                        res, is_oom = fut.result()
+                        peak_rss_mb = max(peak_rss_mb, res.peak_rss_mb)
+                        if res.ok:
+                            results[res.module] = res
+                            compiled_count += 1
+                            emit(
+                                f"[BUILD] OK {res.module} ({eff_j}j/{req_t}t) "
+                                f"wall={res.wall_s:.2f}s peak={res.peak_rss_mb:.0f}MiB "
+                                f"olean={res.olean_bytes / 1024:.1f}KiB"
+                            )
+                            for nxt in sorted(dependents.get(res.module, [])):
+                                in_degree[nxt] -= 1
+                                if in_degree[nxt] == 0:
+                                    ready.append(nxt)
+                                    ready.sort()
+                            if rung_idx > 0:
+                                step_up_pending = True
+                        elif is_oom:
+                            step_oom_mods.append(res.module)
+                            emit(f"[OOM] {res.module} hit memory limit at {eff_j}j/{req_t}t (peak={res.peak_rss_mb:.0f}MiB)")
+                            step_cancel.set()
+                        elif res.error_code == "aborted":
+                            step_aborted_mods.append(res.module)
+                        else:
+                            results[res.module] = res
+                            hard_error = f"{res.module}: {res.error_code} — {res.diagnostic[:300]}"
+                            emit(f"[FAIL] {res.module} ({res.error_code}):\n{res.diagnostic}")
+                            step_cancel.set()
+
+                while ((ready and not step_up_pending) or in_flight) and not hard_error and not step_oom_mods:
+                    if cancel_event is not None and cancel_event.is_set():
+                        hard_error = "Build cancelled by user"
+                        step_cancel.set()
+                        break
+                    while (
+                        ready
+                        and not step_up_pending
+                        and len(in_flight) < eff_j
+                        and not hard_error
+                        and not step_oom_mods
+                    ):
+                        mod = ready.pop(0)
+                        fut = ex.submit(compile_one, mod, req_t, per_proc_mem, step_cancel)
+                        in_flight[fut] = mod
+                    if not in_flight:
+                        break
+                    done_set, _ = concurrent.futures.wait(
+                        in_flight.keys(),
+                        return_when=concurrent.futures.FIRST_COMPLETED,
                     )
-                    for nxt in sorted(dependents.get(res.module, [])):
-                        in_degree[nxt] -= 1
-                        if in_degree[nxt] == 0:
-                            ready.append(nxt)
-                            ready.sort()
-                elif is_oom:
-                    wave_oom_mods.append(res.module)
-                    emit(f"[OOM] {res.module} hit memory limit at {len(wave)}j/{req_t}t (peak={res.peak_rss_mb:.0f}MiB)")
-                elif res.error_code == "aborted":
-                    wave_aborted_mods.append(res.module)
-                else:
-                    results[res.module] = res
-                    hard_error = f"{res.module}: {res.error_code} — {res.diagnostic[:300]}"
-                    emit(f"[FAIL] {res.module} ({res.error_code}):\n{res.diagnostic}")
+                    _drain_completed(done_set)
 
-            if wave_oom_mods and not hard_error:
+                # Cleanly drain any remaining in-flight tasks (preserving any that finished OK before kill)
+                if in_flight:
+                    if hard_error or step_oom_mods:
+                        step_cancel.set()
+                    done_rest, _ = concurrent.futures.wait(in_flight.keys())
+                    _drain_completed(done_rest)
+
+            if step_oom_mods and not hard_error:
                 if rung_idx + 1 < len(ladder):
                     rung_idx += 1
                     backoff_steps += 1
-                    ready = sorted(set(ready) | set(wave_oom_mods) | set(wave_aborted_mods))
+                    ready = sorted(set(ready) | set(step_oom_mods) | set(step_aborted_mods))
                     nj, nt = ladder[rung_idx]
                     emit(f"[OOM-BACKOFF] Preserved {compiled_count} compiled modules; stepping down to {nj}j/{nt}t")
                 else:
-                    for m in wave_oom_mods:
+                    for m in step_oom_mods:
                         results[m] = ModuleBuildResult(
                             module=m,
                             package=graph.modules[m].package,
-                            cache_key=graph.cache_keys[m],
+                            cache_key=mode_cache_keys[m],
                             ok=False,
                             error_code="oom_killed",
                             diagnostic="Exhausted OOM backoff ladder down to 1j/1t",
                         )
-                    hard_error = f"OOM exhausted on {', '.join(wave_oom_mods)}"
+                    hard_error = f"OOM exhausted on {', '.join(step_oom_mods)}"
+            elif step_up_pending and ready and rung_idx > 0 and not hard_error:
+                rung_idx -= 1
+                stepup_steps += 1
+                nj, nt = ladder[rung_idx]
+                emit(f"[OOM-STEPUP] Step succeeded at {eff_j}j/{req_t}t; stepping up to {nj}j/{nt}t")
 
     failed_count = sum(1 for r in results.values() if not r.ok)
     all_ok = failed_count == 0 and len(results) == len(build_list)
@@ -591,10 +808,15 @@ def compile_workspace_dag(
         wall_s=wall_s,
         peak_rss_mb=peak_rss_mb,
         backoff_steps=backoff_steps,
+        stepup_steps=stepup_steps,
         results=results,
         error_summary="" if all_ok else (
-            f"{failed_count} module(s) failed"
-            if failed_count
-            else "Build stopped early before completing all modules"
+            hard_error
+            if "hard_error" in locals() and hard_error
+            else (
+                f"{failed_count} module(s) failed"
+                if failed_count
+                else "Build stopped early before completing all modules"
+            )
         ),
     )

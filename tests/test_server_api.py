@@ -20,9 +20,22 @@ from goldbach_workbench.merger import scan_workspace, sync_vscode_workspace  # n
 from goldbach_workbench.server import create_server  # noqa: E402
 
 
-def _http_json(url: str, payload: dict | None = None) -> tuple[int, dict]:
+def _http_json(
+    url: str,
+    payload: dict | None = None,
+    *,
+    token: str | None = None,
+    content_type: str = "application/json",
+    origin: str | None = None,
+) -> tuple[int, dict]:
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
-    headers = {"Content-Type": "application/json"} if payload is not None else {}
+    headers: dict[str, str] = {}
+    if payload is not None:
+        headers["Content-Type"] = content_type
+    if token is not None:
+        headers["X-Workbench-Token"] = token
+    if origin is not None:
+        headers["Origin"] = origin
     req = urllib.request.Request(url, data=data, headers=headers, method="POST" if payload is not None else "GET")
     try:
         with urllib.request.urlopen(req, timeout=15) as resp:
@@ -71,6 +84,7 @@ class ServerApiTests(unittest.TestCase):
 
             srv = create_server(cfg, host="127.0.0.1", port=0)
             port = srv.server_address[1]
+            tok = srv.auth_token
             th = threading.Thread(target=srv.serve_forever, daemon=True)
             th.start()
             base_url = f"http://127.0.0.1:{port}"
@@ -79,8 +93,21 @@ class ServerApiTests(unittest.TestCase):
                 self.assertEqual(st, 200)
                 self.assertEqual(body["status"], "ok")
 
-                # Import library via POST /api/import
-                st, body = _http_json(base_url + "/api/import", {"source": str(ext_lib), "name": "ext-kit"})
+                # Verify HTML embeds per-session token meta tag
+                with urllib.request.urlopen(base_url + "/", timeout=10) as r:
+                    html = r.read().decode("utf-8")
+                    self.assertIn(f'content="{tok}"', html)
+
+                # CSRF / Auth guards: missing token, bad origin, text/plain Content-Type MUST be rejected
+                st, _ = _http_json(base_url + "/api/sync", {})
+                self.assertEqual(st, 403)
+                st, _ = _http_json(base_url + "/api/sync", {}, token=tok, content_type="text/plain")
+                self.assertEqual(st, 415)
+                st, _ = _http_json(base_url + "/api/sync", {}, token=tok, origin="https://evil.attacker.com")
+                self.assertEqual(st, 403)
+
+                # Import library via authenticated POST /api/import
+                st, body = _http_json(base_url + "/api/import", {"source": str(ext_lib), "name": "ext-kit"}, token=tok)
                 self.assertEqual(st, 200, msg=body)
                 self.assertEqual(body["module_count"], 1)
 
@@ -88,6 +115,7 @@ class ServerApiTests(unittest.TestCase):
                 st, body = _http_json(
                     base_url + "/api/new-paper",
                     {"name": "p1", "module_root": "PaperOne", "imports": ["ExtKit.Core"], "description": "API paper"},
+                    token=tok,
                 )
                 self.assertEqual(st, 200, msg=body)
                 self.assertEqual(body["paper"], "p1")
@@ -97,34 +125,56 @@ class ServerApiTests(unittest.TestCase):
                 self.assertEqual(st, 200)
                 self.assertEqual(ov["counts"]["packages"], 2)
                 self.assertEqual(ov["counts"]["cross_package_edges"], 1)
+                self.assertIn("available_kernels", ov["meta"])
 
                 # Search declarations
                 st, sr = _http_json(base_url + "/api/search?q=weight_pos")
                 self.assertEqual(st, 200)
                 self.assertEqual(sr["declarations"][0]["full_name"], "ExtKit.weight_pos")
 
-                # Slice shows custom non-Mathlib definitions from upstream ExtKit.Core
+                # Slice shows custom non-Mathlib definitions WITH full RHS body (`:= n + 1`)
                 st, sl = _http_json(base_url + "/api/slice?module=PaperOne.Main")
                 self.assertEqual(st, 200)
-                def_names = [d["full_name"] for d in sl["custom_non_mathlib_definitions"]]
-                self.assertIn("ExtKit.myWeight", def_names)
-                self.assertIn("PaperOne.PaperSampleBound", def_names)
+                defs_by_name = {d["full_name"]: d for d in sl["custom_non_mathlib_definitions"]}
+                self.assertIn("ExtKit.myWeight", defs_by_name)
+                self.assertIn(":= n + 1", defs_by_name["ExtKit.myWeight"]["body"])
+                self.assertIn("PaperOne.PaperSampleBound", defs_by_name)
 
                 # Blind read-back is disabled by default (0-AI guarantee)
-                st, rb = _http_json(base_url + "/api/readback", {"module": "ExtKit.Core", "decl": "ExtKit.weight_pos"})
+                st, rb = _http_json(
+                    base_url + "/api/readback",
+                    {"module": "ExtKit.Core", "decl": "ExtKit.weight_pos"},
+                    token=tok,
+                )
                 self.assertEqual(st, 200)
                 self.assertFalse(rb["ok"])
                 self.assertIn("disabled by default", rb["error"])
 
-                # Export minimal bundle
+                # HTTP /api/export MUST refuse to delete/overwrite an existing directory
+                victim_dir = tmp / "victim_dir"
+                victim_dir.mkdir()
+                (victim_dir / "thesis.tex").write_text("precious", encoding="utf-8")
+                st, ex_fail = _http_json(
+                    base_url + "/api/export",
+                    {"modules": ["PaperOne.Main"], "out": str(victim_dir)},
+                    token=tok,
+                )
+                self.assertEqual(st, 400)
+                self.assertTrue((victim_dir / "thesis.tex").is_file())
+
+                # Export minimal bundle (.tar.gz)
                 out_tar = tmp / "p1_export.tar.gz"
-                st, ex = _http_json(base_url + "/api/export", {"modules": ["PaperOne.Main"], "out": str(out_tar)})
+                st, ex = _http_json(
+                    base_url + "/api/export",
+                    {"modules": ["PaperOne.Main"], "out": str(out_tar)},
+                    token=tok,
+                )
                 self.assertEqual(st, 200, msg=ex)
                 self.assertEqual(ex["module_count"], 3)
                 self.assertTrue(out_tar.is_file())
 
                 # Remove package
-                st, rm = _http_json(base_url + "/api/remove", {"name": "p1"})
+                st, rm = _http_json(base_url + "/api/remove", {"name": "p1"}, token=tok)
                 self.assertEqual(st, 200)
                 self.assertEqual(rm["remaining_modules"], 1)
             finally:

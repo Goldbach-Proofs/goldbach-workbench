@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import subprocess
+import tempfile
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -13,7 +14,10 @@ from typing import Any
 
 ALLOWED_AXIOMS_DEFAULT = ["propext", "Classical.choice", "Quot.sound"]
 
-# Standard foundation prefixes matching Goldbach CI v4 policy + core Lean/Mathlib ecosystem.
+# Core Lean 4 + Mathlib ecosystem import prefixes.
+# Project-specific foundation modules (e.g. ResearchSupport, Main, Statements, Lib, New)
+# are resolved dynamically by checking actual precompiled `.olean` presence under base_lean_dir
+# so generic projects using `Main`/`Lib`/`Statements` are never misclassified as base imports.
 BASE_IMPORT_PREFIXES = (
     "Init",
     "Std",
@@ -28,12 +32,9 @@ BASE_IMPORT_PREFIXES = (
     "LeanSearchClient",
     "Cli",
     "Mathlib",
-    "ResearchSupport",
-    "Main",
-    "Statements",
-    "Lib",
-    "New",
 )
+
+GRH_BASE_PREFIXES = ("Main", "Statements", "Lib", "New")
 
 
 @dataclass
@@ -112,6 +113,7 @@ class WorkbenchConfig:
     lean_version_string: str = ""
     leanchecker_bin: str = ""
     leck_bin: str = ""
+    leck_worker_bin: str = ""
     fast_kernel_bin: str = ""
     max_parallel: int = 4
     memory_limit_mb: int = 16384
@@ -160,6 +162,10 @@ class WorkbenchConfig:
     def workspace_dir(self) -> Path:
         return self.workbench_root / "workspace"
 
+    @property
+    def leck_store_dir(self) -> Path:
+        return self.cache_dir / "leck"
+
     def ensure_dirs(self) -> None:
         for d in (
             self.workbench_root,
@@ -167,6 +173,8 @@ class WorkbenchConfig:
             self.olean_dir,
             self.cache_dir / "olean",
             self.cache_dir / "ilean",
+            self.leck_store_dir / "records",
+            self.leck_store_dir / "objects",
             self.repos_dir,
             self.tmp_dir,
             self.reports_dir,
@@ -189,6 +197,7 @@ class WorkbenchConfig:
             "lean_version_string": self.lean_version_string,
             "leanchecker_bin": self.leanchecker_bin,
             "leck_bin": self.leck_bin,
+            "leck_worker_bin": self.leck_worker_bin,
             "fast_kernel_bin": self.fast_kernel_bin,
             "max_parallel": self.max_parallel,
             "memory_limit_mb": self.memory_limit_mb,
@@ -197,9 +206,14 @@ class WorkbenchConfig:
             "readback": self.readback.to_dict(),
             "created_at": self.created_at or now_iso(),
         }
-        tmp = self.config_path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-        os.replace(tmp, self.config_path)
+        fd, tmp_name = tempfile.mkstemp(dir=self.wb_dir, prefix=".workbench-", suffix=".tmp")
+        tmp = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
+            os.replace(tmp, self.config_path)
+        finally:
+            tmp.unlink(missing_ok=True)
 
     @classmethod
     def load(cls, workbench_root: Path) -> WorkbenchConfig:
@@ -221,6 +235,7 @@ class WorkbenchConfig:
             lean_version_string=str(data.get("lean_version_string", "")),
             leanchecker_bin=str(data.get("leanchecker_bin", "")),
             leck_bin=str(data.get("leck_bin", "")),
+            leck_worker_bin=str(data.get("leck_worker_bin", "")),
             fast_kernel_bin=str(data.get("fast_kernel_bin", "")),
             max_parallel=int(data.get("max_parallel", 4)),
             memory_limit_mb=int(data.get("memory_limit_mb", 16384)),
@@ -297,6 +312,21 @@ def _find_binary(name: str, search_dirs: list[Path], extra_candidates: list[Path
     return str(Path(found).resolve()) if found else ""
 
 
+def detect_host_memory_mb() -> int:
+    """Read host physical RAM in MiB on Linux (returns 0 if unavailable)."""
+    meminfo = Path("/proc/meminfo")
+    if not meminfo.is_file():
+        return 0
+    try:
+        for line in meminfo.read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.startswith("MemTotal:"):
+                kib = int(line.split()[1])
+                return max(0, kib // 1024)
+    except (OSError, ValueError, IndexError):
+        return 0
+    return 0
+
+
 def detect_toolchain_bins(
     base_lean_dir: Path,
     *,
@@ -304,9 +334,10 @@ def detect_toolchain_bins(
     lean_bin: str | None = None,
     lake_bin: str | None = None,
     leck_bin: str | None = None,
+    leck_worker_bin: str | None = None,
     fast_kernel_bin: str | None = None,
 ) -> dict[str, str]:
-    """Auto-discover lean, lake, leanchecker, leck, and fast-lean-kernel binaries on Linux."""
+    """Auto-discover lean, lake, leanchecker, leck, leck-worker, and fast-lean-kernel binaries on Linux."""
     dirs: list[Path] = []
     if toolchain_bin_dir is not None:
         dirs.append(toolchain_bin_dir.expanduser().resolve())
@@ -318,6 +349,7 @@ def detect_toolchain_bins(
     if os.environ.get("ELAN_HOME"):
         dirs.append(Path(os.environ["ELAN_HOME"]) / "bin")
     dirs.append(Path.home() / ".elan" / "bin")
+    dirs.append(Path.home() / ".local" / "bin")
     dirs.append(Path("/opt/goldbach-ci/toolchains/lean-4.36.0/bin"))
     for p in sorted(Path("/opt/goldbach-ci/checker-releases").glob("*/bin")) if Path("/opt/goldbach-ci/checker-releases").is_dir() else []:
         dirs.append(p)
@@ -336,6 +368,17 @@ def detect_toolchain_bins(
     resolved_leanchecker = _find_binary("leanchecker", uniq_dirs)
     resolved_leck = str(Path(leck_bin).expanduser().resolve()) if leck_bin else _find_binary("leck", uniq_dirs)
 
+    worker_dirs = list(uniq_dirs)
+    if resolved_leck:
+        leck_parent = Path(resolved_leck).resolve().parent
+        if leck_parent not in worker_dirs:
+            worker_dirs.insert(0, leck_parent)
+    resolved_leck_worker = (
+        str(Path(leck_worker_bin).expanduser().resolve())
+        if leck_worker_bin
+        else _find_binary("leck-worker", worker_dirs)
+    )
+
     flk_extras = [
         Path.home() / "fast-lean-kernel" / "target" / "release" / "fast-lean-kernel",
         Path("/usr/local/bin/fast-lean-kernel"),
@@ -350,6 +393,7 @@ def detect_toolchain_bins(
         "lake_bin": resolved_lake,
         "leanchecker_bin": resolved_leanchecker,
         "leck_bin": resolved_leck,
+        "leck_worker_bin": resolved_leck_worker,
         "fast_kernel_bin": resolved_flk,
     }
 
@@ -413,9 +457,10 @@ def init_workbench(
     lean_bin: str | None = None,
     lake_bin: str | None = None,
     leck_bin: str | None = None,
+    leck_worker_bin: str | None = None,
     fast_kernel_bin: str | None = None,
     max_parallel: int | None = None,
-    memory_limit_mb: int = 16384,
+    memory_limit_mb: int | None = None,
 ) -> WorkbenchConfig:
     """Initialize a local B-end formalization workbench anchored to a CI-aligned Lean+Mathlib base."""
     root = workbench_root.expanduser().resolve()
@@ -430,6 +475,7 @@ def init_workbench(
         lean_bin=lean_bin,
         lake_bin=lake_bin,
         leck_bin=leck_bin,
+        leck_worker_bin=leck_worker_bin,
         fast_kernel_bin=fast_kernel_bin,
     )
     if not bins["lean_bin"]:
@@ -439,7 +485,21 @@ def init_workbench(
 
     lean_ver = query_lean_version(bins["lean_bin"])
     cpu_cnt = os.cpu_count() or 4
-    eff_parallel = max_parallel if max_parallel is not None else max(1, min(8, cpu_cnt // 2 or 1))
+    host_mem_mb = detect_host_memory_mb()
+    if memory_limit_mb is not None:
+        eff_mem_mb = max(2048, int(memory_limit_mb))
+    elif host_mem_mb > 0:
+        eff_mem_mb = max(8192, min(int(host_mem_mb * 0.8), 65536))
+    else:
+        eff_mem_mb = 16384
+
+    # Clamp default concurrency by both CPU and realistic Mathlib per-process RAM (~7 GiB)
+    mem_safe_jobs = max(1, eff_mem_mb // 7168)
+    eff_parallel = (
+        max_parallel
+        if max_parallel is not None
+        else max(1, min(8, cpu_cnt // 2 or 1, mem_safe_jobs))
+    )
 
     existing_packages: list[PackageSpec] = []
     existing_readback = ReadbackConfig()
@@ -459,9 +519,10 @@ def init_workbench(
         lean_version_string=lean_ver,
         leanchecker_bin=bins["leanchecker_bin"],
         leck_bin=bins["leck_bin"],
+        leck_worker_bin=bins["leck_worker_bin"],
         fast_kernel_bin=bins["fast_kernel_bin"],
         max_parallel=eff_parallel,
-        memory_limit_mb=memory_limit_mb,
+        memory_limit_mb=eff_mem_mb,
         packages=existing_packages,
         readback=existing_readback,
         created_at=now_iso(),

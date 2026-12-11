@@ -1,7 +1,7 @@
 # Goldbach Local Formalization Workbench (`gb-workbench`)
 
-> **面向 B 端本地 / 内网 Linux 环境的 Lean 4 形式化工作台与多数学依赖库一键合并工作流**  
-> 严格对齐 [Goldbach Elastic CI v4](https://github.com/Goldbach-Proofs/goldbach-ci)（Lean `v4.36.0` + 钉死版本 Mathlib）· **零第三方 Python 依赖** · **零 Docker / 零 Root / 零 AI 强绑定** · **100% 离线可运行**
+> **面向 B 端本地 / 内网 Linux 环境的 Lean 4 形式化工作台与多数学依赖库合并工作流**  
+> 兼容 [Goldbach Elastic CI v4](https://github.com/Goldbach-Proofs/goldbach-ci) 工具链与基线（Lean `v4.36.0` + 钉死版本 Mathlib + `leck` `prepared.json` 协议）· **零第三方 Python 依赖** · **零 Docker / 零 Root / 零 AI 强绑定** · **100% 离线可运行**
 
 ---
 
@@ -14,12 +14,18 @@
 3. **不想强绑定昂贵的 AI Agent**：核心工作流必须支持纯人类数学家（VS Code + 离线工作台）与确定性内核校验独立闭环，AI 仅作为可选外挂。
 
 **`goldbach-workbench`** 通过一套零依赖纯 Python 3.10+ 工具链 + 离线 Web 工作台，一次性打通：
-- **一键导入与合并（`import`）**：同时支持标准 Lake 仓库（`lakefile.toml` / `lakefile.lean`）、纯 `lean/` 源码目录与 Git URL；自动校验 `lean-toolchain` & `lake-manifest.json` Mathlib commit 对齐、拦截模块命名空间冲突与循环依赖。
-- **零重编共享 Mathlib + 自动同步 VS Code 工作区（`workspace/`）**：直接复用 CI 基座已编译的 Mathlib `.olean` 缓存，自动生成统一 `workspace/lakefile.toml`、`.vscode/settings.json` 与 `activate-env.sh`，在 VS Code 中打开即可直接 `import` 全部已合并引理。
-- **对齐 Goldbach CI v4 的纯 `lean` 并发 DAG 编译器（`build`）**：支持内容寻址 `.olean`/`.ilean` 缓存（`0ms` 硬链接复用）、自适应 OOM 并发降阶（`8j2t → 4j2t → 2j2t → 2j1t → 1j1t`）与 `os.wait4` 精确峰值 RSS 统计。
-- **0-AI 确定性审计引擎（`audit` / `slice`）**：权威 `#print axioms` 白名单审计（仅允许 `propext`、`Classical.choice`、`Quot.sound`）+ 可选独立内核复检（`leanchecker` / `fast-lean-kernel`）+ 传递状态传播（`PROVED` / `CONDITIONAL` / `OPEN_SORRY` / `AXIOM_VIOLATION`）+ 非 Mathlib 自定义定义自包含展开切片。
-- **论文脚手架 & 最小传递闭包裁剪导出（`new-paper` / `export`）**：新建论文自动挂载已合并依赖；交付甲方或推送 CI 时自动计算目标模块的**最小上游依赖闭包**，导出自包含 `.tar.gz` + `MANIFEST.json` + 独立离线 `verify_bundle.py`。
-- **可选盲审自然语言读回（默认关闭）**：若 B 端用户希望启用盲读回，可在 `.wb/workbench.json` 填入自己的内网 Ollama 或 OpenAI 兼容接口（严禁传入原论文文本）。
+- **多库导入与合并（`import`）**：同时支持标准 Lake 仓库（`lakefile.toml` / `lakefile.lean`）、纯 `lean/` 源码目录与 Git URL（克隆防 hook 注入、失败自动回滚）；校验显式声明的 `lean-toolchain` & `lake-manifest.json` Mathlib commit 对齐（无清单的纯目录按 `inherited` 继承基线）、拦截模块命名空间冲突与循环依赖。
+- **零重编共享 Mathlib + 安全增量同步 VS Code 工作区（`workspace/`）**：复用 CI 基座已编译的 Mathlib `.olean` 缓存，生成合法顶层 `[leanOptions]` 的统一 `workspace/lakefile.toml`、`.vscode/settings.json` 与 `activate-env.sh`；增量维护符号链接视图（**不删除用户手工新建的 `.lean` 常规文件**）。
+- **纯 `lean` 动态入度并发 DAG 编译器（`build`）**：支持按编译选项隔离的内容寻址 `.olean`/`.ilean` 缓存（`0ms` 原子硬链接复用）、动态 `FIRST_COMPLETED` 补位调度、自适应 AIMD OOM 并发降阶/回升（`8j2t → 4j2t → 2j2t → 2j1t → 1j1t`）、`os.wait4` 精确峰值 RSS 统计与 `.meta.json` 构建溯源。
+- **0-AI 权威全常量环境审计与独立内核复检（`audit` / `slice`）**：
+  - 基于 Lean 4 Environment（`lean --run` + `loadExts := false`，不执行非受信 `initialize`）遍历 `.olean` 内**全部实际定义常量**（覆盖缩进、Unicode、`private`、`instance`、宏生成声明），强制校验 `.olean` 源码新鲜度（阻止 Stale `.olean` 误报 `PROVED`），白名单仅允许 `propext`、`Classical.choice`、`Quot.sound`；
+  - 可选独立内核复检支持 **`leck`**（复用 Goldbach CI `prepared.json` + baseline identity + `.wb/cache/leck` 增量存储，调用 `leck verify`）、**`fast-lean-kernel`**（带 `--allowed-axioms` + JSON 解析）与 **`leanchecker`**；
+  - 传递状态传播（`PROVED` / `CONDITIONAL` / `OPEN_SORRY` / `AXIOM_VIOLATION` / `STALE` / `UNBUILT` / `AUDIT_ERROR`）+ 工作台闭包自定义定义**完整源码体**（含 `:= ...` 与 `where` 字段）审计切片。
+- **论文脚手架 & 最小传递闭包裁剪导出（`new-paper` / `export`）**：新建论文自动挂载已合并依赖；交付甲方时默认拦截闭包中的 `sorry`/错误红旗（草稿需显式 `--allow-sorry`），导出自包含 `.tar.gz` + `MANIFEST.json` + 离线 `verify_bundle.py`（强制校验 `lean-toolchain`、`mathlib_rev`、全文件 SHA-256 完整性、全量编译及全常量 Lean Env 公理审计）。
+- **本地离线 Web 安全防护**：随机 per-session `X-Workbench-Token` + `Host`/`Origin`/`Content-Type` CSRF 校验 + 全局写操作互斥锁，拒绝通过 HTTP 覆盖任意已有目录。
+- **可选盲审自然语言读回（默认关闭）**：若 B 端用户希望启用盲读回，可在 `.wb/workbench.json` 填入自己的内网 Ollama 或 OpenAI 兼容接口（传入目标签名及完整自定义定义体源码，严禁传入原论文文本）。
+
+> **与 Goldbach Elastic CI v4 的边界说明**：本工具面向本地/内网无 root 工作站，复用相同的 Lean `v4.36.0` + Mathlib 基线与 `leck` `prepared.json` 协议；但不强制启用 CI 的 `systemd-run` / cgroup 沙箱与线上 Policy v4 语法禁令（例如 128 KiB 文件上限或禁止双引号），且本地缓存键按工作台模式独立隔离。请勿在未审查来源的情况下构建不受信任的第三方 `.lean` 仓库（Lean 宏/elaborator 编译期具备本地执行能力）。
 
 ---
 
@@ -87,13 +93,13 @@ source ~/my-math-workbench/workspace/activate-env.sh
 # 动态 DAG 并发编译（自动命中内容寻址 .olean 缓存）
 gb-workbench build --dir ~/my-math-workbench
 
-# 权威 #print axioms 审计 + 可选独立 leanchecker / fast-lean-kernel 复检
-gb-workbench audit --dir ~/my-math-workbench --kernel leanchecker
+# 权威 Lean Env 全常量公理审计 + 可选独立内核复检（leck / fast-lean-kernel / leanchecker）
+gb-workbench audit --dir ~/my-math-workbench --kernel leck
 
-# 0-AI 极速引理检索（多关键词 AND 匹配名称/签名/docstring）
+# 0-AI 引理检索（多关键词 AND 匹配名称/签名/docstring）
 gb-workbench search "Finset Disjoint" --dir ~/my-math-workbench
 
-# 导出某模块的确定性自包含审计切片（完整展开非 Mathlib 自定义定义）
+# 导出某模块的确定性审计切片（包含工作台闭包中自定义定义的完整源码体）
 gb-workbench slice MyPaper.Main --dir ~/my-math-workbench
 ```
 
@@ -142,15 +148,16 @@ goldbach-workbench/
 │   ├── scanner.py                  # Lean 4 源码解析器（嵌套注释/docstring/命名空间/静态红旗）
 │   ├── merger.py                   # 多库导入合并、CI 对齐检查、冲突/环检测、VS Code/Lake 同步
 │   ├── compiler.py                 # 纯 lean 动态 DAG 并发编译器、内容寻址缓存、OOM 降阶
-│   ├── auditor.py                  # #print axioms 审计、独立内核复检、自包含切片、可选盲读回
+│   ├── auditor.py                  # Lean Env 全常量公理审计、leck/fast-lean-kernel/leanchecker 复检、完整定义切片
 │   ├── catalog.py                  # SQLite WAL 持久化目录与多词精确检索
-│   ├── exporter.py                 # 论文脚手架与最小传递闭包打包导出器（含 verify_bundle.py）
-│   ├── server.py                   # 零依赖本地 HTTP 服务与异步任务管理
+│   ├── exporter.py                 # 论文脚手架与最小传递闭包打包导出器（含 SHA-256 + 全常量 verify_bundle.py）
+│   ├── server.py                   # 零依赖本地 HTTP 服务（Token/Origin CSRF 防护与写互斥）
 │   ├── cli.py                      # 完整 CLI 子命令入口
 │   └── web/index.html              # 单文件离线 Web 工作台前端
 └── tests/
-    ├── test_scanner_and_merger.py  # 单元测试（扫描、对齐、冲突、环检测、缓存键）
-    └── test_e2e_lean4.py           # 真实 Lean 4.36.0 + Mathlib + GoldbachCircleToolkit 端到端测试
+    ├── test_scanner_and_merger.py  # 单元测试（扫描、对齐、冲突、环检测、缓存键、leck 协议、安全回归）
+    ├── test_server_api.py          # 本地 HTTP 服务 API、Token/CSRF 安全防护与互斥测试
+    └── test_e2e_lean4.py           # 真实 Lean 4.36.0 + Mathlib + 绕过防线 + 独立内核端到端测试
 ```
 
 ---

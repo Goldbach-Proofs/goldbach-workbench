@@ -41,6 +41,7 @@ def cmd_init(args: argparse.Namespace) -> int:
         lean_bin=args.lean,
         lake_bin=args.lake,
         leck_bin=args.leck,
+        leck_worker_bin=args.leck_worker,
         fast_kernel_bin=args.fast_kernel,
         max_parallel=args.max_parallel,
         memory_limit_mb=args.memory_mb,
@@ -59,7 +60,10 @@ def cmd_init(args: argparse.Namespace) -> int:
                 "lean_bin": cfg.lean_bin,
                 "leanchecker_bin": cfg.leanchecker_bin,
                 "leck_bin": cfg.leck_bin,
+                "leck_worker_bin": cfg.leck_worker_bin,
                 "fast_kernel_bin": cfg.fast_kernel_bin,
+                "max_parallel": cfg.max_parallel,
+                "memory_limit_mb": cfg.memory_limit_mb,
             }
         )
     else:
@@ -68,7 +72,11 @@ def cmd_init(args: argparse.Namespace) -> int:
         print(f"  Toolchain    : {cfg.toolchain} ({cfg.lean_version_string})")
         print(f"  Mathlib Rev  : {cfg.mathlib_rev or '(unpinned)'}")
         print(f"  Lean Binary  : {cfg.lean_bin}")
-        print(f"  Kernels      : leanchecker={cfg.leanchecker_bin or 'none'}, fast-lean-kernel={cfg.fast_kernel_bin or 'none'}, leck={cfg.leck_bin or 'none'}")
+        print(f"  Resources    : max_parallel={cfg.max_parallel}, memory_limit_mb={cfg.memory_limit_mb}")
+        print(
+            f"  Kernels      : leck={cfg.leck_bin or 'none'} (worker={cfg.leck_worker_bin or 'auto'}), "
+            f"fast-lean-kernel={cfg.fast_kernel_bin or 'none'}, leanchecker={cfg.leanchecker_bin or 'none'}"
+        )
     return 0
 
 
@@ -104,6 +112,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         "leanchecker_ready": bool(cfg.leanchecker_bin) and Path(cfg.leanchecker_bin).is_file(),
         "fast_kernel_ready": bool(cfg.fast_kernel_bin) and Path(cfg.fast_kernel_bin).is_file(),
         "leck_ready": bool(cfg.leck_bin) and Path(cfg.leck_bin).is_file(),
+        "leck_worker_ready": bool(cfg.leck_worker_bin) and Path(cfg.leck_worker_bin).is_file(),
         "readback_enabled": cfg.readback.enabled,
     }
     if args.json:
@@ -155,6 +164,9 @@ def cmd_sync(args: argparse.Namespace) -> int:
     graph = scan_workspace(cfg)
     if graph.cycle:
         print(f"ERROR: Import cycle detected: {' -> '.join(graph.cycle)}", file=sys.stderr)
+        return 1
+    if graph.collisions:
+        print(f"ERROR: Module collision detected: {'; '.join(graph.collisions[:8])}", file=sys.stderr)
         return 1
     sync_vscode_workspace(cfg, graph)
     WorkbenchCatalog(cfg.catalog_path).sync_from_graph(cfg, graph)
@@ -305,6 +317,8 @@ def cmd_export(args: argparse.Namespace) -> int:
         args.modules,
         Path(args.out),
         include_oleans=args.include_oleans,
+        allow_sorry=args.allow_sorry,
+        overwrite=args.overwrite,
     )
     if args.json:
         _emit_json(res)
@@ -338,9 +352,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--lean", default=None, help="Explicit path to lean binary")
     sp.add_argument("--lake", default=None, help="Explicit path to lake binary")
     sp.add_argument("--leck", default=None, help="Explicit path to leck binary")
+    sp.add_argument("--leck-worker", default=None, help="Explicit path to leck-worker binary")
     sp.add_argument("--fast-kernel", default=None, help="Explicit path to fast-lean-kernel binary")
     sp.add_argument("--max-parallel", type=int, default=None, help="Max concurrent lean compilations")
-    sp.add_argument("--memory-mb", type=int, default=16384, help="Total memory budget (MiB) for build waves")
+    sp.add_argument("--memory-mb", type=int, default=None, help="Total memory budget (MiB) for build waves (auto-detected if omitted)")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(func=cmd_init)
 
@@ -388,11 +403,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(func=cmd_build)
 
-    sp = sub.add_parser("audit", help="Run authoritative #print axioms audit + optional independent kernel replay")
+    sp = sub.add_parser("audit", help="Run authoritative Lean Env full-constant axiom audit + optional independent kernel replay")
     sp.add_argument("modules", nargs="*", help="Optional target module(s)")
     sp.add_argument("--dir", default=".")
     sp.add_argument("--package", default=None)
-    sp.add_argument("--kernel", choices=["none", "leanchecker", "fast-lean-kernel"], default="none")
+    sp.add_argument("--kernel", choices=["none", "leck", "fast-lean-kernel", "leanchecker"], default="none")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(func=cmd_audit)
 
@@ -433,6 +448,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--out", required=True, help="Output .tar.gz file or directory path")
     sp.add_argument("--dir", default=".")
     sp.add_argument("--include-oleans", action="store_true", help="Bundle precompiled .olean artifacts")
+    sp.add_argument("--allow-sorry", action="store_true", help="Allow exporting draft bundles containing sorry/error flags")
+    sp.add_argument("--overwrite", action="store_true", help="Allow overwriting an existing output directory")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(func=cmd_export)
 

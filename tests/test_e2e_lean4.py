@@ -21,7 +21,7 @@ from goldbach_workbench.catalog import WorkbenchCatalog  # noqa: E402
 from goldbach_workbench.compiler import compile_workspace_dag  # noqa: E402
 from goldbach_workbench.config import init_workbench  # noqa: E402
 from goldbach_workbench.exporter import create_paper_project, export_minimal_bundle  # noqa: E402
-from goldbach_workbench.merger import import_package, scan_workspace  # noqa: E402
+from goldbach_workbench.merger import import_package, scan_workspace, sync_vscode_workspace  # noqa: E402
 from goldbach_workbench.server import create_server  # noqa: E402
 
 REAL_BASE = Path(os.environ.get("GOLDBACH_E2E_BASE", str(Path.home() / "AI4S" / "workspace" / "goldbach-proofs" / "lean")))
@@ -138,12 +138,21 @@ class RealLean4EndToEndTests(unittest.TestCase):
             self.assertEqual(b2.compiled_count, 0)
             self.assertEqual(b2.cache_hits, 5)
 
-            # 5. Authoritative `#print axioms` + independent `leanchecker` replay on clean target closure
+            # 5. Authoritative Lean Env audit + independent kernels (`leanchecker`, plus `leck` if installed)
             rep_clean = audit_workspace(cfg, graph, target_modules=["DemoPaper.Main"], kernel_engine="leanchecker")
             self.assertTrue(rep_clean.ok, msg=json.dumps(rep_clean.to_dict(), indent=2))
             self.assertEqual(rep_clean.modules["DemoPaper.Main"].status, "PROVED")
             self.assertEqual(rep_clean.modules["DemoPaper.Main"].kernel_verdict, "ACCEPTED")
             self.assertEqual(rep_clean.modules["GoldbachCircleToolkit.GreedyHittingSet"].status, "PROVED")
+
+            if cfg.leck_bin and Path(cfg.leck_bin).is_file():
+                rep_leck = audit_workspace(cfg, graph, target_modules=["DemoPaper.Main"], kernel_engine="leck")
+                self.assertTrue(rep_leck.ok, msg=json.dumps(rep_leck.to_dict(), indent=2))
+                self.assertEqual(rep_leck.modules["DemoPaper.Main"].kernel_verdict, "ACCEPTED")
+                # Second leck replay should hit local `.wb/cache/leck` (reused)
+                rep_leck2 = audit_workspace(cfg, graph, target_modules=["DemoPaper.Main"], kernel_engine="leck")
+                self.assertTrue(rep_leck2.ok, msg=json.dumps(rep_leck2.to_dict(), indent=2))
+                self.assertIn("reused", rep_leck2.modules["DemoPaper.Main"].kernel_detail)
 
             # 6. Audit entire workspace -> verify OPEN_SORRY and CONDITIONAL propagation
             rep_all = audit_workspace(cfg, graph, kernel_engine="none")
@@ -211,6 +220,134 @@ class RealLean4EndToEndTests(unittest.TestCase):
             finally:
                 srv.shutdown()
                 srv.server_close()
+
+    def test_audit_hardening_blocks_bypasses_stale_olean_cache_poison_and_tamper(self) -> None:
+        """Adversarial regression suite on REAL Lean 4.36.0 + lake + leanchecker (+ fast-lean-kernel/leck)."""
+        with tempfile.TemporaryDirectory(prefix="gb-wb-adv-") as td:
+            tmp = Path(td)
+            wb_root = tmp / "wb"
+            cfg = init_workbench(wb_root, REAL_BASE, toolchain_bin_dir=REAL_TOOLCHAIN_BIN, max_parallel=2)
+
+            # 1. Empty workspace lakefile.toml MUST be valid for real `lake env`
+            g0 = scan_workspace(cfg)
+            ws0 = sync_vscode_workspace(cfg, g0)
+            lake_empty = subprocess.run(
+                [cfg.lake_bin, "env", "printenv", "LEAN_PATH"],
+                cwd=str(ws0),
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(lake_empty.returncode, 0, msg=lake_empty.stderr)
+
+            # 2. Adversarial Lean modules covering every previously exploitable audit bypass
+            pkg = tmp / "adv_pkg"
+            (pkg / "lean" / "AdvPkg").mkdir(parents=True)
+            (pkg / "lean" / "AdvPkg" / "BypassIndent.lean").write_text(
+                "import Init\n"
+                "  axiom hidden_false : False\n"
+                "  theorem indented_goldbach : False := hidden_false\n"
+                "theorem π_goldbach : False := hidden_false\n",
+                encoding="utf-8",
+            )
+            (pkg / "lean" / "AdvPkg" / "BypassNamespace.lean").write_text(
+                "import Init\n"
+                "namespace A.B\n"
+                "def innocent : Nat := 1\n"
+                "end B\n"
+                "private axiom secret_ax : False\n"
+                "theorem disguised_false : False := secret_ax\n"
+                "end A\n",
+                encoding="utf-8",
+            )
+            (pkg / "lean" / "AdvPkg" / "CleanMod.lean").write_text(
+                "import Init\n"
+                'def msg : String := "sorry inside string"\n'
+                "def qchar : Char := '\"'\n"
+                "-- sorry inside comment after quote char\n"
+                "def GoldbachProp (n : Nat) : Prop := n = n\n"
+                "theorem clean_ok (n : Nat) : GoldbachProp n := rfl\n",
+                encoding="utf-8",
+            )
+            (pkg / "lean" / "AdvPkg" / "AutoImp.lean").write_text(
+                "import Init\n"
+                "theorem auto_imp_test : x = x := rfl\n",
+                encoding="utf-8",
+            )
+
+            _, graph = import_package(cfg, str(pkg), name="adv-pkg")
+            b1 = compile_workspace_dag(cfg, graph, max_parallel=2)
+            self.assertTrue(b1.ok, msg=b1.error_summary)
+
+            # 2a. Indented / Unicode / private-axiom / namespace bypasses MUST ALL fail as AXIOM_VIOLATION
+            rep = audit_workspace(
+                cfg,
+                graph,
+                target_modules=["AdvPkg.BypassIndent", "AdvPkg.BypassNamespace", "AdvPkg.CleanMod"],
+                kernel_engine="leanchecker",
+            )
+            self.assertFalse(rep.ok)
+            self.assertEqual(rep.modules["AdvPkg.BypassIndent"].status, "AXIOM_VIOLATION")
+            self.assertEqual(rep.modules["AdvPkg.BypassNamespace"].status, "AXIOM_VIOLATION")
+            # String `"sorry"` + quote char `'"'` must NOT false-positive a clean module!
+            self.assertEqual(rep.modules["AdvPkg.CleanMod"].status, "PROVED")
+            self.assertEqual(rep.modules["AdvPkg.CleanMod"].kernel_verdict, "ACCEPTED")
+
+            # 2a-ii. Real `fast-lean-kernel` must ACCEPT CleanMod and REJECT BypassIndent
+            if cfg.fast_kernel_bin and Path(cfg.fast_kernel_bin).is_file():
+                rep_flk_ok = audit_workspace(cfg, graph, target_modules=["AdvPkg.CleanMod"], kernel_engine="fast-lean-kernel")
+                self.assertTrue(rep_flk_ok.ok, msg=json.dumps(rep_flk_ok.to_dict(), indent=2))
+                self.assertEqual(rep_flk_ok.modules["AdvPkg.CleanMod"].kernel_verdict, "ACCEPTED")
+
+                rep_flk_bad = audit_workspace(cfg, graph, target_modules=["AdvPkg.BypassIndent"], kernel_engine="fast-lean-kernel")
+                self.assertFalse(rep_flk_bad.ok)
+                self.assertEqual(rep_flk_bad.modules["AdvPkg.BypassIndent"].kernel_verdict, "REJECTED")
+
+            # 2b. `strict_options=True` must NOT be poisoned by cached `strict_options=False` AutoImp.olean
+            b_strict = compile_workspace_dag(cfg, graph, target_modules=["AdvPkg.AutoImp"], strict_options=True, force=False)
+            self.assertFalse(b_strict.ok)
+            self.assertEqual(b_strict.cache_hits, 0)
+
+            # 2c. Export refuses dirty BypassIndent by default; even with allow_sorry=True, verify_bundle.py rejects it!
+            with self.assertRaises(ValueError):
+                export_minimal_bundle(cfg, graph, ["AdvPkg.BypassIndent"], tmp / "blocked_bundle")
+            dirty_bundle = tmp / "dirty_bundle"
+            export_minimal_bundle(cfg, graph, ["AdvPkg.BypassIndent"], dirty_bundle, allow_sorry=True)
+            vres_dirty = subprocess.run(
+                [sys.executable, str(dirty_bundle / "verify_bundle.py"), "--base", str(REAL_BASE), "--lean", str(REAL_TOOLCHAIN_BIN / "lean")],
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            self.assertEqual(vres_dirty.returncode, 4, msg=vres_dirty.stdout + vres_dirty.stderr)
+
+            # 2d. Export clean module, tamper source after export -> verify_bundle.py MUST reject SHA-256 mismatch (rc=2)
+            clean_bundle = tmp / "clean_bundle"
+            export_minimal_bundle(cfg, graph, ["AdvPkg.CleanMod"], clean_bundle)
+            tampered_src = clean_bundle / "lean" / "AdvPkg" / "CleanMod.lean"
+            tampered_src.write_text(tampered_src.read_text(encoding="utf-8") + "\n-- tampered\n", encoding="utf-8")
+            vres_tamper = subprocess.run(
+                [sys.executable, str(clean_bundle / "verify_bundle.py"), "--base", str(REAL_BASE), "--lean", str(REAL_TOOLCHAIN_BIN / "lean")],
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            self.assertEqual(vres_tamper.returncode, 2, msg=vres_tamper.stdout + vres_tamper.stderr)
+
+            # 2e. Stale .olean check: tamper CleanMod.lean WITHOUT rebuilding -> audit MUST report STALE!
+            (pkg / "lean" / "AdvPkg" / "CleanMod.lean").write_text(
+                "import Init\naxiom bad : False\ntheorem clean_ok (n : Nat) : False := bad\n",
+                encoding="utf-8",
+            )
+            g_stale = scan_workspace(cfg)
+            rep_stale = audit_workspace(cfg, g_stale, target_modules=["AdvPkg.CleanMod"], kernel_engine="leanchecker")
+            self.assertFalse(rep_stale.ok)
+            self.assertEqual(rep_stale.modules["AdvPkg.CleanMod"].status, "STALE")
+
+            # 2f. Unknown target module must fail cleanly instead of silent ok=True
+            b_typo = compile_workspace_dag(cfg, g_stale, target_modules=["AdvPkg.DoesNotExist"])
+            self.assertFalse(b_typo.ok)
+            self.assertIn("Unknown target", b_typo.error_summary)
 
 
 if __name__ == "__main__":

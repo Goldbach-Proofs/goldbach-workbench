@@ -11,13 +11,16 @@ SRC = Path(__file__).resolve().parents[1] / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
+from goldbach_workbench.auditor import _run_leck_verify_batch, build_self_contained_audit_slice  # noqa: E402
 from goldbach_workbench.catalog import WorkbenchCatalog  # noqa: E402
 from goldbach_workbench.config import WorkbenchConfig  # noqa: E402
+from goldbach_workbench.exporter import create_paper_project, export_minimal_bundle  # noqa: E402
 from goldbach_workbench.merger import (  # noqa: E402
     compute_module_cache_key,
     import_package,
     remove_package,
     scan_workspace,
+    sync_vscode_workspace,
 )
 from goldbach_workbench.scanner import (  # noqa: E402
     discover_package_layout,
@@ -176,7 +179,141 @@ class ScannerAndMergerTests(unittest.TestCase):
         k2_mod = compute_module_cache_key(
             base_snapshot_id="s1", toolchain="4.36.0", module="B", source_sha256="bbb", direct_dep_keys=[k1_mod]
         )
+        k1_strict = compute_module_cache_key(
+            base_snapshot_id="s1",
+            toolchain="4.36.0",
+            module="A",
+            source_sha256="aaa",
+            direct_dep_keys=[],
+            strict_options=True,
+        )
         self.assertNotEqual(k2, k2_mod)
+        self.assertNotEqual(k1, k1_strict)
+
+    def test_scanner_lexer_namespace_unicode_and_full_body(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            f = root / "Demo" / "Edge.lean"
+            f.parent.mkdir(parents=True)
+            f.write_text(
+                'import Init\n'
+                'def msg : String := "sorry not a sorry"\n'
+                "def qchar : Char := '\"'\n"
+                '-- comment after quote char with sorry\n'
+                'def VacuousProp (n : Nat) : Prop := True\n'
+                'structure FakeCert where\n'
+                '  trivial_field : Unit\n'
+                'namespace A.B\n'
+                'def inside_ab : Nat := 1\n'
+                'end B\n'
+                'theorem under_a : True := trivial\n'
+                '  theorem indented_thm : True := trivial\n'
+                'theorem π_thm : True := trivial\n'
+                'end A\n',
+                encoding="utf-8",
+            )
+            sm = scan_lean_module("Demo.Edge", "demo", f, root)
+            self.assertFalse(sm.has_sorry)
+            by_name = {d.full_name: d for d in sm.declarations}
+            self.assertIn("A.B.inside_ab", by_name)
+            self.assertIn("A.under_a", by_name)
+            self.assertIn("A.indented_thm", by_name)
+            self.assertIn("A.π_thm", by_name)
+            self.assertIn(":= True", by_name["VacuousProp"].body)
+            self.assertIn("trivial_field : Unit", by_name["FakeCert"].body)
+
+    def test_security_and_workspace_preservation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            base_lean, fake_lean = _make_fake_base(tmp)
+            cfg = _make_cfg(tmp / "wb", base_lean, fake_lean)
+
+            # 1. Path traversal in create_paper_project must fail BEFORE touching filesystem
+            with self.assertRaises(ValueError):
+                create_paper_project(cfg, "../escaped", module_root="Escaped")
+            self.assertFalse((tmp / "wb" / "escaped").exists())
+
+            # 2. Empty workspace lakefile.toml must use top-level [leanOptions] (never orphan [lean_lib.leanOptions])
+            g0 = scan_workspace(cfg)
+            ws = sync_vscode_workspace(cfg, g0)
+            toml_text = (ws / "lakefile.toml").read_text(encoding="utf-8")
+            self.assertIn("[leanOptions]", toml_text)
+            self.assertNotIn("[lean_lib.leanOptions]", toml_text)
+
+            # 3. User-created regular file under workspace/src must survive sync_vscode_workspace
+            paper_dir, _, g1 = create_paper_project(cfg, "my-paper", module_root="MyPaper")
+            user_file = cfg.workspace_dir / "src" / "MyPaper" / "UserDraft.lean"
+            user_file.write_text("theorem keep_me : True := trivial\n", encoding="utf-8")
+            sync_vscode_workspace(cfg, g1)
+            self.assertTrue(user_file.is_file())
+
+            # 4. Export must refuse to overwrite an existing directory unless overwrite=True
+            victim = tmp / "existing_dir"
+            victim.mkdir()
+            (victim / "important.txt").write_text("do not delete", encoding="utf-8")
+            with self.assertRaises(FileExistsError):
+                export_minimal_bundle(cfg, g1, ["MyPaper.Main"], victim)
+            self.assertTrue((victim / "important.txt").is_file())
+
+            # 5. Audit slice exposes full definition body
+            sl = build_self_contained_audit_slice(g1, "MyPaper.Main")
+            defs = sl["custom_non_mathlib_definitions"]
+            self.assertTrue(any("0 ≤ n" in d.get("body", "") for d in defs))
+
+    def test_leck_verify_batch_protocol_and_oom_backoff(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            base_lean, fake_lean = _make_fake_base(tmp)
+            cfg = _make_cfg(tmp / "wb", base_lean, fake_lean)
+
+            pkg = tmp / "pkg_l"
+            (pkg / "lean" / "ModL").mkdir(parents=True)
+            (pkg / "lean" / "ModL" / "A.lean").write_text("import Init\ntheorem a : True := trivial\n", encoding="utf-8")
+            (pkg / "lean" / "ModL" / "B.lean").write_text("import ModL.A\ntheorem b : True := a\n", encoding="utf-8")
+            _, g = import_package(cfg, str(pkg), name="pkg-l")
+
+            # Materialize fake .oleans for ModL.A and ModL.B
+            for mod in ("ModL.A", "ModL.B"):
+                op = cfg.olean_dir / Path(*mod.split(".")).with_suffix(".olean")
+                op.parent.mkdir(parents=True, exist_ok=True)
+                op.write_bytes(b"fake-olean-" + mod.encode())
+
+            # Mock `leck` that simulates OOM on -j2, succeeds with verified JSON on -j1
+            marker = tmp / "leck_calls.log"
+            mock_leck = tmp / "leck"
+            mock_leck.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, os, sys\n"
+                f"with open({str(marker)!r}, 'a') as f:\n"
+                "    f.write(' '.join(sys.argv[1:]) + '\\n')\n"
+                "assert sys.argv[1] == 'verify'\n"
+                "prep_path = sys.argv[sys.argv.index('--prepared') + 1]\n"
+                "prep = json.loads(open(prep_path).read())\n"
+                "assert 'targets' in prep and 'modules' in prep\n"
+                "if '-j2' in sys.argv:\n"
+                "    sys.stderr.write('std::bad_alloc\\n')\n"
+                "    sys.exit(1)\n"
+                "mods = [{'name': t, 'state': 'replayed', 'duration_ms': 12} for t in prep['targets']]\n"
+                "print(json.dumps({'outcome': 'verified', 'modules': mods}))\n",
+                encoding="utf-8",
+            )
+            mock_leck.chmod(0o755)
+            cfg.leck_bin = str(mock_leck)
+
+            logs: list[str] = []
+            out = _run_leck_verify_batch(
+                cfg,
+                g,
+                ["ModL.A", "ModL.B"],
+                [base_lean / ".lake" / "packages" / "mathlib" / ".lake" / "build" / "lib" / "lean"],
+                str(cfg.olean_dir),
+                logs.append,
+            )
+            self.assertEqual(out["ModL.A"][0], "ACCEPTED")
+            self.assertEqual(out["ModL.B"][0], "ACCEPTED")
+            self.assertTrue(any("stepping down" in ln for ln in logs))
+            calls = marker.read_text(encoding="utf-8").splitlines()
+            self.assertGreaterEqual(len(calls), 2)
 
     def test_lakefile_lib_discovery_skips_exe(self) -> None:
         with tempfile.TemporaryDirectory() as td:

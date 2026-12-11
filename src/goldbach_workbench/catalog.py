@@ -6,7 +6,7 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
-from .auditor import AuditReport
+from .auditor import AuditReport, check_olean_freshness
 from .compiler import DagBuildSummary
 from .config import WorkbenchConfig, now_iso
 from .merger import WorkspaceGraph
@@ -69,6 +69,7 @@ CREATE TABLE IF NOT EXISTS declarations (
     line INTEGER NOT NULL,
     end_line INTEGER NOT NULL,
     signature TEXT NOT NULL,
+    body TEXT NOT NULL DEFAULT '',
     docstring TEXT NOT NULL,
     has_sorry INTEGER NOT NULL,
     nat_sub_risk INTEGER NOT NULL,
@@ -97,6 +98,10 @@ class WorkbenchCatalog:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as conn:
             conn.executescript(SCHEMA_SQL)
+            # Lightweight forward migration for existing DBs lacking `declarations.body`
+            cols = {row[1] for row in conn.execute("PRAGMA table_info(declarations)")}
+            if "body" not in cols:
+                conn.execute("ALTER TABLE declarations ADD COLUMN body TEXT NOT NULL DEFAULT ''")
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.db_path), timeout=30.0)
@@ -153,9 +158,9 @@ class WorkbenchCatalog:
                 ck = graph.cache_keys.get(mod_name, "")
                 prev = prev_mods.get(mod_name)
                 same_ck = prev is not None and prev["cache_key"] == ck and ck != ""
-                olean_exists = (cfg.olean_dir / Path(*mod_name.split(".")).with_suffix(".olean")).is_file()
+                fresh_state, _ = check_olean_freshness(cfg, graph, mod_name)
 
-                if same_ck and olean_exists:
+                if same_ck and fresh_state == "FRESH":
                     build_ok = prev["build_ok"]
                     build_cache_hit = prev["build_cache_hit"]
                     build_wall_s = prev["build_wall_s"]
@@ -167,6 +172,19 @@ class WorkbenchCatalog:
                     forbidden_axioms_json = prev["forbidden_axioms_json"]
                     kernel_engine = prev["kernel_engine"]
                     kernel_verdict = prev["kernel_verdict"]
+                elif same_ck and prev["build_ok"] == 0:
+                    # Preserve recent compile failure & diagnostic until source actually changes
+                    build_ok = 0
+                    build_cache_hit = 0
+                    build_wall_s = prev["build_wall_s"]
+                    peak_rss_mb = prev["peak_rss_mb"]
+                    olean_bytes = 0
+                    build_error = prev["build_error"]
+                    audit_status = "BUILD_FAILED"
+                    direct_axioms_json = "[]"
+                    forbidden_axioms_json = "[]"
+                    kernel_engine = ""
+                    kernel_verdict = ""
                 else:
                     build_ok = None
                     build_cache_hit = 0
@@ -174,7 +192,7 @@ class WorkbenchCatalog:
                     peak_rss_mb = 0.0
                     olean_bytes = 0
                     build_error = ""
-                    audit_status = "UNBUILT"
+                    audit_status = "STALE" if fresh_state == "STALE" else "UNBUILT"
                     direct_axioms_json = "[]"
                     forbidden_axioms_json = "[]"
                     kernel_engine = ""
@@ -209,16 +227,16 @@ class WorkbenchCatalog:
                 )
 
                 for d in sm.declarations:
-                    if same_ck and olean_exists and (mod_name, d.full_name) in prev_decl_audit:
+                    if same_ck and fresh_state == "FRESH" and (mod_name, d.full_name) in prev_decl_audit:
                         d_status, d_axioms = prev_decl_audit[(mod_name, d.full_name)]
                     else:
-                        d_status = "OPEN_SORRY" if d.has_sorry else "UNBUILT"
+                        d_status = "OPEN_SORRY" if d.has_sorry else ("STALE" if fresh_state == "STALE" else "UNBUILT")
                         d_axioms = "[]"
                     conn.execute(
                         "INSERT INTO declarations "
                         "(full_name, short_name, kind, visibility, module, package, line, end_line, "
-                        "signature, docstring, has_sorry, nat_sub_risk, audit_status, axioms_json) "
-                        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        "signature, body, docstring, has_sorry, nat_sub_risk, audit_status, axioms_json) "
+                        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                         (
                             d.full_name,
                             d.short_name,
@@ -229,6 +247,7 @@ class WorkbenchCatalog:
                             d.line,
                             d.end_line,
                             d.signature,
+                            d.body,
                             d.docstring,
                             1 if d.has_sorry else 0,
                             1 if d.nat_sub_risk else 0,
@@ -374,27 +393,34 @@ class WorkbenchCatalog:
             clauses.append("audit_status = ?")
             params.append(status)
 
+        def _escape_like(val: str) -> str:
+            return val.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
         tokens = [t.strip() for t in query.split() if t.strip()]
         for tok in tokens:
-            like = f"%{tok}%"
-            clauses.append("(full_name LIKE ? OR signature LIKE ? OR docstring LIKE ? OR module LIKE ?)")
+            like = f"%{_escape_like(tok)}%"
+            clauses.append(
+                "(full_name LIKE ? ESCAPE '\\' OR signature LIKE ? ESCAPE '\\' "
+                "OR docstring LIKE ? ESCAPE '\\' OR module LIKE ? ESCAPE '\\')"
+            )
             params.extend([like, like, like, like])
 
         where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
         q_norm = query.strip()
         order_params: list[Any] = []
         if q_norm:
+            q_esc = f"%{_escape_like(q_norm)}%"
             order_sql = (
                 "ORDER BY "
                 "CASE "
                 "WHEN lower(short_name) = lower(?) OR lower(full_name) = lower(?) THEN 0 "
-                "WHEN lower(full_name) LIKE lower(?) THEN 1 "
-                "WHEN lower(signature) LIKE lower(?) THEN 2 "
+                "WHEN lower(full_name) LIKE lower(?) ESCAPE '\\' THEN 1 "
+                "WHEN lower(signature) LIKE lower(?) ESCAPE '\\' THEN 2 "
                 "ELSE 3 END, "
                 "CASE WHEN kind IN ('theorem','lemma') THEN 0 ELSE 1 END, "
                 "full_name ASC"
             )
-            order_params = [q_norm, q_norm, f"%{q_norm}%", f"%{q_norm}%"]
+            order_params = [q_norm, q_norm, q_esc, q_esc]
         else:
             order_sql = "ORDER BY CASE WHEN kind IN ('theorem','lemma') THEN 0 ELSE 1 END, full_name ASC"
         sql = f"SELECT * FROM declarations {where} {order_sql} LIMIT ?"

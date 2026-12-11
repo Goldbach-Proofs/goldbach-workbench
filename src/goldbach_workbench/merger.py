@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import subprocess
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -20,7 +21,7 @@ from .config import (
 )
 from .scanner import ScannedModule, discover_package_layout, scan_lean_module
 
-CACHE_KEY_VERSION = "gb-workbench-v1"
+CACHE_KEY_VERSION = "gb-workbench-v2"
 PKG_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")
 
 
@@ -41,6 +42,30 @@ class WorkspaceGraph:
     topo_order: list[str]
     cycle: list[str] = field(default_factory=list)
     cache_keys: dict[str, str] = field(default_factory=dict)
+    source_fingerprints: dict[str, str] = field(default_factory=dict)
+    collisions: list[str] = field(default_factory=list)
+
+    def compute_cache_keys(
+        self,
+        base_snapshot_id: str,
+        toolchain: str,
+        *,
+        strict_options: bool = False,
+    ) -> dict[str, str]:
+        """Compute transitive cache keys parameterized by compiler options."""
+        out: dict[str, str] = {}
+        for mod in self.topo_order:
+            sm = self.modules[mod]
+            dep_keys = [out[d] for d in self.workspace_deps.get(mod, []) if d in out]
+            out[mod] = compute_module_cache_key(
+                base_snapshot_id=base_snapshot_id,
+                toolchain=toolchain,
+                module=mod,
+                source_sha256=sm.source_sha256,
+                direct_dep_keys=dep_keys,
+                strict_options=strict_options,
+            )
+        return out
 
     def transitive_closure(self, targets: list[str]) -> list[str]:
         """Return target modules + all transitive workspace dependencies in topological order."""
@@ -115,16 +140,38 @@ def compute_module_cache_key(
     module: str,
     source_sha256: str,
     direct_dep_keys: list[str],
+    strict_options: bool = False,
 ) -> str:
-    """Content-addressed cache key aligned with Goldbach CI v4 hashing semantics."""
+    """Content-addressed cache key covering base snapshot, toolchain, compile mode, source, and direct deps."""
     h = hashlib.sha256()
     h.update(CACHE_KEY_VERSION.encode("ascii") + b"\0")
     h.update(base_snapshot_id.encode("ascii") + b"\0")
     h.update(toolchain.encode("utf-8") + b"\0")
+    h.update((b"strict=1" if strict_options else b"strict=0") + b"\0")
     h.update(module.encode("utf-8") + b"\0")
     h.update(source_sha256.encode("ascii") + b"\0")
     for dk in sorted(direct_dep_keys):
         h.update(dk.encode("ascii") + b"\0")
+    return h.hexdigest()
+
+
+def compute_source_fingerprint(
+    *,
+    base_snapshot_id: str,
+    toolchain: str,
+    module: str,
+    source_sha256: str,
+    direct_dep_fingerprints: list[str],
+) -> str:
+    """Mode-independent transitive source fingerprint used to detect stale .olean files during audit."""
+    h = hashlib.sha256()
+    h.update(b"gb-src-fp-v1\0")
+    h.update(base_snapshot_id.encode("ascii") + b"\0")
+    h.update(toolchain.encode("utf-8") + b"\0")
+    h.update(module.encode("utf-8") + b"\0")
+    h.update(source_sha256.encode("ascii") + b"\0")
+    for fp in sorted(direct_dep_fingerprints):
+        h.update(fp.encode("ascii") + b"\0")
     return h.hexdigest()
 
 
@@ -164,6 +211,7 @@ def scan_workspace(cfg: WorkbenchConfig) -> WorkspaceGraph:
     base_dirs = discover_base_olean_dirs(cfg.base_lean_dir, cfg.lean_bin)
     modules: dict[str, ScannedModule] = {}
     package_modules: dict[str, list[str]] = {}
+    collisions: list[str] = []
 
     for pkg in cfg.packages:
         if not pkg.enabled:
@@ -181,7 +229,8 @@ def scan_workspace(cfg: WorkbenchConfig) -> WorkspaceGraph:
         mod_names: list[str] = []
         for mod_name, abs_path in layout.modules.items():
             if mod_name in modules:
-                # Duplicate module should have been blocked on import; keep first deterministically.
+                owner = modules[mod_name].package
+                collisions.append(f"{mod_name} (owned by {owner!r}, duplicated in {pkg.name!r})")
                 continue
             sm = scan_lean_module(mod_name, pkg.name, abs_path, layout.lean_root)
             modules[mod_name] = sm
@@ -250,17 +299,27 @@ def scan_workspace(cfg: WorkbenchConfig) -> WorkspaceGraph:
                     ready.append(nxt)
                     ready.sort()
 
-    # Compute transitive content-addressed cache keys in topological order
+    # Compute transitive content-addressed cache keys and source fingerprints in topological order
     cache_keys: dict[str, str] = {}
+    source_fingerprints: dict[str, str] = {}
     for mod in topo_order:
         sm = modules[mod]
         dep_keys = [cache_keys[d] for d in workspace_deps[mod] if d in cache_keys]
+        dep_fps = [source_fingerprints[d] for d in workspace_deps[mod] if d in source_fingerprints]
         cache_keys[mod] = compute_module_cache_key(
             base_snapshot_id=cfg.base_snapshot_id,
             toolchain=cfg.toolchain,
             module=mod,
             source_sha256=sm.source_sha256,
             direct_dep_keys=dep_keys,
+            strict_options=False,
+        )
+        source_fingerprints[mod] = compute_source_fingerprint(
+            base_snapshot_id=cfg.base_snapshot_id,
+            toolchain=cfg.toolchain,
+            module=mod,
+            source_sha256=sm.source_sha256,
+            direct_dep_fingerprints=dep_fps,
         )
 
     return WorkspaceGraph(
@@ -274,6 +333,8 @@ def scan_workspace(cfg: WorkbenchConfig) -> WorkspaceGraph:
         topo_order=topo_order,
         cycle=cycle,
         cache_keys=cache_keys,
+        source_fingerprints=source_fingerprints,
+        collisions=collisions,
     )
 
 
@@ -299,98 +360,166 @@ def import_package(
     if existing is not None and not replace:
         raise ValueError(f"Package {pkg_name!r} already exists in workbench. Pass --replace to overwrite.")
 
+    cfg.ensure_dirs()
+    staged_clone_dir: Path | None = None
+    final_clone_dir: Path | None = None
+
     if _is_git_url(source):
-        target_dir = cfg.repos_dir / pkg_name
-        if target_dir.exists():
-            shutil.rmtree(target_dir)
-        cmd = ["git", "clone", "--depth", "1"]
+        if git_ref and git_ref.startswith("-"):
+            raise ValueError(f"Invalid git_ref {git_ref!r}: must not start with '-'")
+        final_clone_dir = (cfg.repos_dir / pkg_name).resolve()
+        staged_clone_dir = (cfg.tmp_dir / f"clone-{pkg_name}-{uuid.uuid4().hex[:8]}").resolve()
+        cmd = [
+            "git",
+            "clone",
+            "--depth",
+            "1",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "--no-recurse-submodules",
+        ]
         if git_ref:
             cmd.extend(["--branch", git_ref])
-        cmd.extend([source, str(target_dir)])
+        cmd.extend(["--", source, str(staged_clone_dir)])
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
         if res.returncode != 0:
+            shutil.rmtree(staged_clone_dir, ignore_errors=True)
             raise RuntimeError(f"git clone failed ({res.returncode}): {res.stderr.strip()}")
-        local_path = target_dir.resolve()
+        local_path = staged_clone_dir
     else:
         local_path = Path(source).expanduser().resolve()
         if not local_path.is_dir():
             raise FileNotFoundError(f"Source directory not found: {local_path}")
 
-    layout = discover_package_layout(
-        local_path,
-        explicit_lean_root=lean_root,
-        only_roots=only_roots,
-        exclude_modules=exclude_modules,
-    )
-    if not layout.modules:
-        raise ValueError(
-            f"No valid Lean modules discovered under {layout.lean_root}. "
-            "Check --lean-root or --only-roots filters."
+    try:
+        layout = discover_package_layout(
+            local_path,
+            explicit_lean_root=lean_root,
+            only_roots=only_roots,
+            exclude_modules=exclude_modules,
+        )
+        if not layout.modules:
+            raise ValueError(
+                f"No valid Lean modules discovered under {layout.lean_root}. "
+                "Check --lean-root or --only-roots filters."
+            )
+
+        alignment_status, alignment_notes = check_alignment(cfg, layout.toolchain, layout.mathlib_rev)
+        if alignment_status == "mismatch" and not allow_mismatch:
+            raise ValueError(
+                f"CI alignment check failed for {pkg_name!r}: {alignment_notes}. "
+                "Align lean-toolchain / lake-manifest.json or pass --allow-mismatch to import anyway."
+            )
+
+        # Check module name collisions against other registered packages
+        existing_graph = scan_workspace(cfg)
+        collisions: list[str] = []
+        for mod_name in sorted(layout.modules):
+            if mod_name in existing_graph.modules and existing_graph.modules[mod_name].package != pkg_name:
+                owner = existing_graph.modules[mod_name].package
+                collisions.append(f"{mod_name} (already owned by {owner!r})")
+        if collisions:
+            preview = ", ".join(collisions[:8])
+            more = f" (+{len(collisions) - 8} more)" if len(collisions) > 8 else ""
+            raise ValueError(
+                f"Module namespace collision importing {pkg_name!r}: {preview}{more}. "
+                "Use --exclude-module or --only-root to disambiguate."
+            )
+
+        spec_local_path = layout.local_path
+        spec_lean_root = layout.lean_root
+        spec_git_rev = _get_git_rev(layout.local_path)
+
+        # Compute tentative spec against staged path first to run cycle check before replacing live clone
+        spec = PackageSpec(
+            name=pkg_name,
+            kind=kind,
+            source=source,
+            local_path=str(spec_local_path),
+            lean_root=str(spec_lean_root),
+            roots=layout.roots,
+            exclude_modules=list(exclude_modules or []),
+            toolchain=layout.toolchain or cfg.toolchain,
+            mathlib_rev=layout.mathlib_rev or cfg.mathlib_rev,
+            alignment_status=alignment_status,
+            alignment_notes=alignment_notes,
+            enabled=True,
+            imported_at=now_iso(),
+            git_rev=spec_git_rev,
         )
 
-    alignment_status, alignment_notes = check_alignment(cfg, layout.toolchain, layout.mathlib_rev)
-    if alignment_status == "mismatch" and not allow_mismatch:
-        raise ValueError(
-            f"CI alignment check failed for {pkg_name!r}: {alignment_notes}. "
-            "Align lean-toolchain / lake-manifest.json or pass --allow-mismatch to import anyway."
-        )
-
-    # Check module name collisions against other registered packages
-    existing_graph = scan_workspace(cfg)
-    collisions: list[str] = []
-    for mod_name in sorted(layout.modules):
-        if mod_name in existing_graph.modules and existing_graph.modules[mod_name].package != pkg_name:
-            owner = existing_graph.modules[mod_name].package
-            collisions.append(f"{mod_name} (already owned by {owner!r})")
-    if collisions:
-        preview = ", ".join(collisions[:8])
-        more = f" (+{len(collisions) - 8} more)" if len(collisions) > 8 else ""
-        raise ValueError(
-            f"Module namespace collision importing {pkg_name!r}: {preview}{more}. "
-            "Use --exclude-module or --only-root to disambiguate."
-        )
-
-    spec = PackageSpec(
-        name=pkg_name,
-        kind=kind,
-        source=source,
-        local_path=str(layout.local_path),
-        lean_root=str(layout.lean_root),
-        roots=layout.roots,
-        exclude_modules=list(exclude_modules or []),
-        toolchain=layout.toolchain or cfg.toolchain,
-        mathlib_rev=layout.mathlib_rev or cfg.mathlib_rev,
-        alignment_status=alignment_status,
-        alignment_notes=alignment_notes,
-        enabled=True,
-        imported_at=now_iso(),
-        git_rev=_get_git_rev(layout.local_path),
-    )
-
-    if existing is not None:
-        cfg.packages = [spec if p.name == pkg_name else p for p in cfg.packages]
-    else:
-        cfg.packages.append(spec)
-
-    graph = scan_workspace(cfg)
-    if graph.cycle:
-        # Roll back package registration on cyclic import
-        cfg.packages = [p for p in cfg.packages if p.name != pkg_name]
+        old_packages = list(cfg.packages)
         if existing is not None:
-            cfg.packages.append(existing)
-        raise ValueError(f"Import cycle introduced by {pkg_name!r}: {' -> '.join(graph.cycle)}")
+            cfg.packages = [spec if p.name == pkg_name else p for p in cfg.packages]
+        else:
+            cfg.packages.append(spec)
+
+        graph = scan_workspace(cfg)
+        if graph.cycle:
+            cfg.packages = old_packages
+            raise ValueError(f"Import cycle introduced by {pkg_name!r}: {' -> '.join(graph.cycle)}")
+
+        # Promote staged Git clone into .wb/repos/<pkg_name> only after every guard passes
+        if staged_clone_dir is not None and final_clone_dir is not None:
+            rel_lean = spec_lean_root.relative_to(staged_clone_dir)
+            if final_clone_dir.exists():
+                shutil.rmtree(final_clone_dir)
+            shutil.move(str(staged_clone_dir), str(final_clone_dir))
+            staged_clone_dir = None
+            spec.local_path = str(final_clone_dir)
+            spec.lean_root = str((final_clone_dir / rel_lean).resolve())
+            graph = scan_workspace(cfg)
+    except Exception:
+        if staged_clone_dir is not None and staged_clone_dir.exists():
+            shutil.rmtree(staged_clone_dir, ignore_errors=True)
+        raise
+
+    # Clean stale .olean artifacts for any modules dropped during --replace
+    if existing is not None:
+        old_mods = set(existing_graph.package_modules.get(pkg_name, []))
+        new_mods = set(graph.package_modules.get(pkg_name, []))
+        _purge_module_artifacts(cfg, sorted(old_mods - new_mods))
 
     cfg.save()
     sync_vscode_workspace(cfg, graph)
     return spec, graph
 
 
+def _purge_module_artifacts(cfg: WorkbenchConfig, modules: list[str]) -> None:
+    """Remove compiled .olean/.ilean/.meta.json files from .wb/olean for removed modules."""
+    olean_root = cfg.olean_dir.resolve()
+    for mod in modules:
+        rel = Path(*mod.split("."))
+        for suffix in (".olean", ".olean.server", ".olean.private", ".ilean", ".meta.json"):
+            p = olean_root / rel.with_suffix(suffix)
+            p.unlink(missing_ok=True)
+        # Clean empty parent directories up to olean_root
+        cur = (olean_root / rel).parent
+        while cur != olean_root and cur.is_dir():
+            try:
+                cur.rmdir()
+            except OSError:
+                break
+            cur = cur.parent
+
+
 def remove_package(cfg: WorkbenchConfig, name: str) -> WorkspaceGraph:
     pkg = cfg.get_package(name)
     if pkg is None:
         raise KeyError(f"Package {name!r} is not registered in this workbench.")
+    before_graph = scan_workspace(cfg)
+    dropped_mods = list(before_graph.package_modules.get(name, []))
     cfg.packages = [p for p in cfg.packages if p.name != name]
     cfg.save()
+    _purge_module_artifacts(cfg, dropped_mods)
+    # Remove managed git clone inside .wb/repos/ if applicable (never touch user local directories)
+    try:
+        lp = Path(pkg.local_path).resolve()
+        repos_root = cfg.repos_dir.resolve()
+        if lp.parent == repos_root and lp.is_dir():
+            shutil.rmtree(lp, ignore_errors=True)
+    except OSError:
+        pass
     graph = scan_workspace(cfg)
     sync_vscode_workspace(cfg, graph)
     return graph
@@ -432,27 +561,57 @@ def sync_vscode_workspace(cfg: WorkbenchConfig, graph: WorkspaceGraph) -> Path:
         shutil.rmtree(ws_build_lean)
     os.symlink(cfg.olean_dir.resolve(), ws_build_lean)
 
-    # 3. Materialize unified read-only symlink source view under workspace/src/
+    # 3. Incrementally sync symlink source view under workspace/src/
+    # NEVER call shutil.rmtree(src_view): preserve any regular files a user may have created in VS Code!
     src_view = ws / "src"
-    if src_view.exists():
-        shutil.rmtree(src_view)
     src_view.mkdir(parents=True, exist_ok=True)
 
+    desired_links: dict[Path, Path] = {}
     all_roots: set[str] = set()
     for mod_name, sm in sorted(graph.modules.items()):
         rel = Path(*mod_name.split(".")).with_suffix(".lean")
-        dst = src_view / rel
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        if dst.exists() or dst.is_symlink():
-            dst.unlink()
-        os.symlink(sm.abs_path, dst)
+        dst = (src_view / rel)
+        desired_links[dst] = sm.abs_path
         all_roots.add(mod_name.split(".", 1)[0])
 
-    # 4. Write umbrella lakefile.toml covering mathlib + all merged roots
+    # Remove stale symlinks only; never touch regular user-authored files
+    for dirpath, _dirnames, filenames in os.walk(src_view, topdown=False):
+        dp = Path(dirpath)
+        for fn in filenames:
+            fp = dp / fn
+            if fp.is_symlink() and fp not in desired_links:
+                fp.unlink(missing_ok=True)
+        if dp != src_view:
+            try:
+                dp.rmdir()
+            except OSError:
+                pass
+
+    for dst, target in desired_links.items():
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if dst.is_symlink():
+            try:
+                if dst.resolve() == target.resolve():
+                    continue
+            except OSError:
+                pass
+            dst.unlink()
+            os.symlink(target, dst)
+        elif not dst.exists():
+            os.symlink(target, dst)
+        # If a regular file already exists at dst, preserve it untouched rather than destroying user edits.
+
+    # 4. Write umbrella lakefile.toml with valid top-level [leanOptions] (works for 0, 1, or N libs)
     mathlib_rev = cfg.mathlib_rev or "main"
     lines = [
         'name = "goldbach_workbench"',
         'srcDir = "src"',
+        "",
+        "[leanOptions]",
+        "autoImplicit = false",
+        "relaxedAutoImplicit = false",
+        "pp.unicode.fun = true",
+        "maxHeartbeats = 4000000",
         "",
         "[[require]]",
         'name = "mathlib"',
@@ -468,16 +627,6 @@ def sync_vscode_workspace(cfg: WorkbenchConfig, graph: WorkspaceGraph) -> Path:
                 "",
             ]
         )
-    lines.extend(
-        [
-            "[lean_lib.leanOptions]",
-            "autoImplicit = false",
-            "relaxedAutoImplicit = false",
-            "pp.unicode.fun = true",
-            "maxHeartbeats = 4000000",
-            "",
-        ]
-    )
     (ws / "lakefile.toml").write_text("\n".join(lines), encoding="utf-8")
 
     # 5. Write .vscode/settings.json pointing Lean 4 extension to exact toolchain & merged LEAN_PATH

@@ -132,7 +132,10 @@
     <button onclick="doSync()">刷新扫描</button>
     <button class="primary" onclick="triggerBuild()">全量构建 (DAG)</button>
     <button onclick="triggerAudit('none')">公理审计</button>
-    <button id="btnKernelAudit" onclick="triggerAudit('leanchecker')" style="display:none">独立内核复检</button>
+    <span id="kernelAuditGroup" style="display:none;align-items:center;gap:4px;">
+      <select id="kernelSelect" style="padding:5px 8px;font-size:12px;"></select>
+      <button onclick="triggerSelectedKernelAudit()">独立内核复检</button>
+    </span>
   </div>
 </header>
 
@@ -234,8 +237,11 @@
         <select id="qStatus">
           <option value="">全部状态</option>
           <option value="PROVED">PROVED</option>
+          <option value="OPEN_SORRY">OPEN_SORRY</option>
           <option value="SORRY">SORRY</option>
           <option value="FORBIDDEN_AXIOM">FORBIDDEN_AXIOM</option>
+          <option value="MISSING_REPORT">MISSING_REPORT</option>
+          <option value="STALE">STALE</option>
           <option value="UNBUILT">UNBUILT</option>
         </select>
         <button class="primary" onclick="runSearch()">检索</button>
@@ -272,6 +278,7 @@
         <div class="row" style="margin-top:8px;">
           <input id="expOut" class="grow mono" placeholder="输出路径（留空默认写入 .wb/reports/bundle_*.tar.gz）" />
           <label class="muted"><input type="checkbox" id="expOleans" /> 打包预编译 .olean</label>
+          <label class="muted"><input type="checkbox" id="expAllowSorry" /> 允许含 sorry 草稿</label>
         </div>
         <div class="row">
           <button class="primary" onclick="doExport()">导出最小自包含包</button>
@@ -316,15 +323,24 @@ function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
 
+function getAuthToken() {
+  const m = document.querySelector('meta[name="gb-workbench-token"]');
+  return m ? m.getAttribute('content') || '' : '';
+}
+
 function statusPill(st) {
-  if (st === 'PROVED') return '<span class="pill ok">PROVED</span>';
-  if (st === 'CONDITIONAL' || st === 'OPEN_SORRY' || st === 'SORRY') return `<span class="pill warn">${esc(st)}</span>`;
-  if (st === 'AXIOM_VIOLATION' || st === 'FORBIDDEN_AXIOM' || st === 'BUILD_FAILED' || st === 'AUDIT_ERROR') return `<span class="pill err">${esc(st)}</span>`;
+  if (st === 'PROVED' || st === 'OK') return `<span class="pill ok">${esc(st)}</span>`;
+  if (st === 'CONDITIONAL' || st === 'OPEN_SORRY' || st === 'SORRY' || st === 'STALE') return `<span class="pill warn">${esc(st)}</span>`;
+  if (st === 'AXIOM_VIOLATION' || st === 'FORBIDDEN_AXIOM' || st === 'BUILD_FAILED' || st === 'AUDIT_ERROR' || st === 'FAILED' || st === 'MISSING_REPORT') return `<span class="pill err">${esc(st)}</span>`;
+  if (st === 'RUNNING') return `<span class="pill blue">RUNNING</span>`;
   return `<span class="pill">${esc(st || 'UNBUILT')}</span>`;
 }
 
 async function api(path, opts = {}) {
-  const res = await fetch(path, { headers: {'Content-Type': 'application/json'}, ...opts });
+  const headers = {'Content-Type': 'application/json', ...(opts.headers || {})};
+  const tok = getAuthToken();
+  if (tok) headers['X-Workbench-Token'] = tok;
+  const res = await fetch(path, { ...opts, headers });
   const data = await res.json();
   if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
   return data;
@@ -347,7 +363,18 @@ async function loadOverview() {
   document.getElementById('hdrMathlib').textContent = 'Mathlib ' + (cachedMeta.mathlib_rev || 'unpinned').slice(0, 12);
   document.getElementById('wsPath').textContent = cachedMeta.workspace_dir || '-';
   document.getElementById('activateCmd').textContent = 'source ' + (cachedMeta.activate_script || '');
-  document.getElementById('btnKernelAudit').style.display = cachedMeta.leanchecker_ready ? 'inline-block' : 'none';
+
+  const availKernels = cachedMeta.available_kernels || [];
+  const kGroup = document.getElementById('kernelAuditGroup');
+  const kSel = document.getElementById('kernelSelect');
+  if (availKernels.length) {
+    const prevK = kSel.value;
+    kSel.innerHTML = availKernels.map(k => `<option value="${esc(k)}">${esc(k)}</option>`).join('');
+    if (prevK && availKernels.includes(prevK)) kSel.value = prevK;
+    kGroup.style.display = 'inline-flex';
+  } else {
+    kGroup.style.display = 'none';
+  }
 
   const c = ov.counts || {};
   const st = c.by_status || {};
@@ -365,8 +392,14 @@ async function loadOverview() {
 
   const pkgs = ov.packages || [];
   const pkgOptions = '<option value="">全部工程</option>' + pkgs.map(p => `<option value="${esc(p.name)}">${esc(p.name)} (${esc(p.kind)})</option>`).join('');
-  document.getElementById('dagPkgFilter').innerHTML = pkgOptions;
-  document.getElementById('qPkg').innerHTML = pkgOptions;
+  const dagFilter = document.getElementById('dagPkgFilter');
+  const qPkg = document.getElementById('qPkg');
+  const prevDagPkg = dagFilter.value;
+  const prevQPkg = qPkg.value;
+  dagFilter.innerHTML = pkgOptions;
+  qPkg.innerHTML = pkgOptions;
+  if (prevDagPkg && pkgs.some(p => p.name === prevDagPkg)) dagFilter.value = prevDagPkg;
+  if (prevQPkg && pkgs.some(p => p.name === prevQPkg)) qPkg.value = prevQPkg;
 
   document.getElementById('pkgBody').innerHTML = pkgs.length ? pkgs.map(p => `
     <tr>
@@ -377,12 +410,17 @@ async function loadOverview() {
       <td>${p.alignment_status === 'aligned' ? '<span class="pill ok">ALIGNED</span>' : p.alignment_status === 'inherited' ? '<span class="pill blue">INHERITED</span>' : '<span class="pill warn">MISMATCH</span>'}</td>
       <td><code title="${esc(p.lean_root)}">${esc(p.lean_root)}</code></td>
       <td>
-        <button class="sm" onclick="triggerBuild('${esc(p.name)}')">构建</button>
-        <button class="sm" onclick="triggerAudit('none', '${esc(p.name)}')">审计</button>
-        <button class="sm danger" onclick="doRemove('${esc(p.name)}')">移除</button>
+        <button class="sm" data-action="build-pkg" data-pkg="${esc(p.name)}">构建</button>
+        <button class="sm" data-action="audit-pkg" data-pkg="${esc(p.name)}">审计</button>
+        <button class="sm danger" data-action="remove-pkg" data-pkg="${esc(p.name)}">移除</button>
       </td>
     </tr>
   `).join('') : '<tr><td colspan="7" class="muted">尚未导入任何数学工程。在上方填入本地路径或 Git URL 一键合并。</td></tr>';
+}
+
+function triggerSelectedKernelAudit() {
+  const k = document.getElementById('kernelSelect').value || 'none';
+  triggerAudit(k);
 }
 
 async function doSync() {
@@ -465,12 +503,16 @@ async function loadJobs() {
   ).join('');
   const cur = jobs.find(j => j.job_id === activeJobId);
   if (cur) {
+    const jobBadge = cur.status === 'ok' ? 'OK' : cur.status === 'failed' ? 'FAILED' : 'RUNNING';
     document.getElementById('jobMeta').innerHTML =
-      `任务 <code>${esc(cur.job_id)}</code> · 类型 <code>${esc(cur.kind)}</code> · 状态 ${statusPill(cur.status === 'ok' ? 'PROVED' : cur.status === 'failed' ? 'BUILD_FAILED' : 'RUNNING')} · 开始 ${esc(cur.started_at)}`;
+      `任务 <code>${esc(cur.job_id)}</code> · 类型 <code>${esc(cur.kind)}</code> · 状态 ${statusPill(jobBadge)} · 开始 ${esc(cur.started_at)}`;
     const tail = cur.result && Object.keys(cur.result).length ? '\n--- SUMMARY ---\n' + JSON.stringify(cur.result.summary || {
       ok: cur.result.ok, total: cur.result.total_modules, compiled: cur.result.compiled_count,
-      cache_hits: cur.result.cache_hits, wall_s: cur.result.wall_s, peak_rss_mb: cur.result.peak_rss_mb
-    }, null, 2) : '';
+      cache_hits: cur.result.cache_hits, failed: cur.result.failed_count,
+      wall_s: cur.result.wall_s, peak_rss_mb: cur.result.peak_rss_mb,
+      backoff_steps: cur.result.backoff_steps, stepup_steps: cur.result.stepup_steps,
+      error_summary: cur.result.error_summary || cur.error || ''
+    }, null, 2) : (cur.error ? '\n--- ERROR ---\n' + cur.error : '');
     document.getElementById('jobLog').textContent = (cur.logs || []).join('\n') + tail;
   }
   return jobs.some(j => j.status === 'running');
@@ -518,7 +560,7 @@ async function loadGraph() {
     });
   });
 
-  const colorOf = st => st === 'PROVED' ? '#3fb950' : (st === 'CONDITIONAL' || st === 'OPEN_SORRY') ? '#d29922' : (st === 'AXIOM_VIOLATION' || st === 'BUILD_FAILED') ? '#f85149' : '#6e7681';
+  const colorOf = st => st === 'PROVED' ? '#3fb950' : (st === 'CONDITIONAL' || st === 'OPEN_SORRY' || st === 'STALE') ? '#d29922' : (st === 'AXIOM_VIOLATION' || st === 'BUILD_FAILED' || st === 'AUDIT_ERROR') ? '#f85149' : '#6e7681';
   const edgeSvg = edges.map(e => {
     const a = pos[e.from], b = pos[e.to];
     if (!a || !b) return '';
@@ -534,7 +576,7 @@ async function loadGraph() {
     const p = pos[n.id];
     const col = colorOf(n.audit_status);
     const shortLabel = n.id.length > 26 ? '…' + n.id.slice(-25) : n.id;
-    return `<g style="cursor:pointer" onclick="loadSlice('${esc(n.id)}')">
+    return `<g style="cursor:pointer" data-action="load-slice" data-mod="${esc(n.id)}">
       <rect x="${p.x}" y="${p.y}" width="${nodeW}" height="${nodeH}" rx="7" fill="#161b22" stroke="${col}" stroke-width="1.8"/>
       <text x="${p.x + 10}" y="${p.y + 18}" fill="#e6edf3" font-size="11.5" font-family="monospace" font-weight="600">${esc(shortLabel)}</text>
       <text x="${p.x + 10}" y="${p.y + 34}" fill="#8b949e" font-size="10.5">${esc(n.package)} · ${esc(n.audit_status || 'UNBUILT')}</text>
@@ -551,20 +593,26 @@ async function loadSlice(mod, decl = null) {
     const q = '?module=' + encodeURIComponent(mod) + (decl ? '&decl=' + encodeURIComponent(decl) : '');
     const s = await api('/api/slice' + q);
     const defs = s.custom_non_mathlib_definitions || [];
+    const customAxioms = s.custom_axioms || [];
     const flags = s.static_flags || [];
     const mods = s.transitive_workspace_modules || [];
+    const nonMathBase = s.non_mathlib_base_imports || [];
+    const emptyNote = nonMathBase.length
+      ? `(工作台闭包内无自定义定义；另依赖非 Mathlib 基座模块：${nonMathBase.join(', ')})`
+      : '(工作台闭包内无自定义定义)';
     panel.innerHTML = `
       <div class="row" style="justify-content:space-between;">
         <strong><code>${esc(s.module)}</code></strong>
-        <button class="sm" onclick="copyText('import ${esc(s.module)}')">复制 import</button>
+        <button class="sm" data-action="copy-import" data-mod="${esc(s.module)}">复制 import</button>
       </div>
-      <div class="muted">所属工程：${esc(s.package)} · 传递依赖模块数：${mods.length} · 自定义非 Mathlib 定义：${defs.length}</div>
+      <div class="muted">所属工程：${esc(s.package)} · 传递依赖模块数：${mods.length} · 自定义定义：${defs.length}${customAxioms.length ? ` · 自定义公理：${customAxioms.length}` : ''}</div>
+      ${nonMathBase.length ? `<div class="muted" style="margin-top:4px;">非 Mathlib 基座依赖：<code>${esc(nonMathBase.join(', '))}</code></div>` : ''}
       ${flags.length ? `<div style="margin-top:8px;"><strong>静态审计红旗：</strong>${flags.map(f => `<div class="muted">• [${esc(f.severity)}] ${esc(f.module)}:${f.line || '-'} — ${esc(f.message)}</div>`).join('')}</div>` : '<div class="muted" style="margin-top:8px;">静态红旗：无</div>'}
       <div style="margin-top:10px;"><strong>传递依赖闭包 (rests_on)：</strong>
         <pre>${esc(mods.map(m => `${m.module} [${m.package}] sha256=${m.sha256.slice(0,12)}${m.has_sorry ? ' (SORRY)' : ''}`).join('\n'))}</pre>
       </div>
-      <div style="margin-top:10px;"><strong>展开的非 Mathlib 自定义定义（前 25 条）：</strong>
-        <pre>${esc(defs.length ? defs.slice(0, 25).map(d => `[${d.module}] ${d.signature}`).join('\n\n') : '(无 — 纯 Mathlib 依赖)')}</pre>
+      <div style="margin-top:10px;"><strong>工作台闭包自定义定义完整源码（共 ${defs.length} 条，显示前 ${Math.min(defs.length, 40)} 条）：</strong>
+        <pre>${esc(defs.length ? defs.slice(0, 40).map(d => `-- [${d.module}:${d.line}]\n${d.body || d.signature}`).join('\n\n') : emptyNote)}</pre>
       </div>
     `;
   } catch (e) {
@@ -596,8 +644,8 @@ async function runSearch() {
         ${r.nat_sub_risk ? '<span class="pill warn">Nat 减法提示</span>' : ''}
       </td>
       <td>
-        <button class="sm" onclick="copyText('import ${esc(r.module)}')">复制 import</button>
-        <button class="sm" onclick="switchTab('dag', document.querySelector('nav button[data-tab=dag]'));loadSlice('${esc(r.module)}','${esc(r.full_name)}')">审计切片</button>
+        <button class="sm" data-action="copy-import" data-mod="${esc(r.module)}">复制 import</button>
+        <button class="sm" data-action="open-slice" data-mod="${esc(r.module)}" data-decl="${esc(r.full_name)}">审计切片</button>
       </td>
     </tr>
   `).join('') : '<tr><td colspan="6" class="muted">没有匹配的声明。</td></tr>';
@@ -635,6 +683,7 @@ async function doExport() {
         modules,
         out: document.getElementById('expOut').value.trim() || null,
         include_oleans: document.getElementById('expOleans').checked,
+        allow_sorry: document.getElementById('expAllowSorry').checked,
       }),
     });
     const out = document.getElementById('expResult');
@@ -643,6 +692,22 @@ async function doExport() {
     toast(`导出完成：${r.module_count} 个最小闭包模块 -> ${r.output}`);
   } catch (e) { toast(e.message, true); }
 }
+
+// Delegated click handler avoids inline onclick JS-string injection (e.g. Lean identifiers like `foo'`)
+document.addEventListener('click', (ev) => {
+  const el = ev.target.closest('[data-action]');
+  if (!el) return;
+  const act = el.getAttribute('data-action');
+  if (act === 'build-pkg') return triggerBuild(el.getAttribute('data-pkg'));
+  if (act === 'audit-pkg') return triggerAudit('none', el.getAttribute('data-pkg'));
+  if (act === 'remove-pkg') return doRemove(el.getAttribute('data-pkg'));
+  if (act === 'copy-import') return copyText('import ' + el.getAttribute('data-mod'));
+  if (act === 'load-slice') return loadSlice(el.getAttribute('data-mod'));
+  if (act === 'open-slice') {
+    switchTab('dag', document.querySelector('nav button[data-tab="dag"]'));
+    return loadSlice(el.getAttribute('data-mod'), el.getAttribute('data-decl'));
+  }
+});
 
 loadOverview();
 </script>
