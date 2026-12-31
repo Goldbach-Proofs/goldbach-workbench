@@ -10,7 +10,13 @@ from typing import Any
 from .config import parse_lake_manifest
 
 SEGMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-IMPORT_LINE_RE = re.compile(r"^\s*(?:(?:public|private|meta)\s+)*import\s+([A-Za-z_][A-Za-z0-9_.]*)\s*$")
+HEADER_PREFIX_RE = re.compile(r"\s*(?:module\s+)?(?:prelude\s+)?")
+# Consume a whole name even when the layout detector cannot represent it.
+_IMPORT_PART = r"(?:«[^»]*»|[^\s.«»#@]+)"
+IMPORT_RE = re.compile(
+    r"(?:(?:public|private|meta)\s+)*import\b\s*(?:all\b\s*)?"
+    rf"({_IMPORT_PART}(?:\.{_IMPORT_PART})*)\s*"
+)
 _IDENT_PART = r"(?:«[^»]+»|[A-Za-z_\u0080-\uffff][A-Za-z0-9_'\u0080-\uffff]*)"
 _QUAL_IDENT = rf"{_IDENT_PART}(?:\.{_IDENT_PART})*"
 DECL_START_RE = re.compile(
@@ -133,6 +139,7 @@ def strip_lean_comments_and_extract_docstrings(text: str) -> tuple[str, dict[int
     Returns (cleaned_text_same_line_count, {docstring_end_line_1based: docstring_body}).
     """
     n = len(text)
+    last_quote_end = text.rfind("»")
     out: list[str] = []
     docstrings: dict[int, str] = {}
     i = 0
@@ -162,6 +169,14 @@ def strip_lean_comments_and_extract_docstrings(text: str) -> tuple[str, dict[int
                 # Mask string literal body so tokens like `"sorry"` never trigger static code red flags
                 out.append(" ")
             i += 1
+            continue
+
+        # Comment delimiters inside a quoted identifier are part of its name.
+        if ch == "«" and i < last_quote_end:
+            end = text.find("»", i + 1)
+            out.append(text[i : end + 1])
+            line += text.count("\n", i, end)
+            i = end + 1
             continue
 
         # Character literal (e.g. `'"'`, `'\n'`, `'a'`), avoiding identifier primes like `foo'`
@@ -299,21 +314,23 @@ def scan_lean_module(module: str, package: str, abs_path: Path, lean_root: Path)
     cleaned, docstrings = strip_lean_comments_and_extract_docstrings(text)
     clean_lines = cleaned.splitlines()
 
-    # 1. Extract top-level imports
+    # 1. Lean headers may start with module and/or prelude. Match from the
+    # current position only, so imports can span lines but never skip a command.
     imports: list[str] = []
     seen_imps: set[str] = set()
-    for line in clean_lines:
-        s = line.strip()
-        if not s:
+    pos = HEADER_PREFIX_RE.match(cleaned).end()
+    while m := IMPORT_RE.match(cleaned, pos):
+        pos = m.end()
+        # Only unquote complete ASCII segments. A dot inside a quoted name
+        # must never be reinterpreted as a directory separator.
+        parts = m.group(1).split(".")
+        parts = [p[1:-1] if p.startswith("«") and p.endswith("»") else p for p in parts]
+        if not all(SEGMENT_RE.fullmatch(p) for p in parts):
             continue
-        m = IMPORT_LINE_RE.match(line)
-        if m:
-            mod = m.group(1)
-            if mod not in seen_imps:
-                seen_imps.add(mod)
-                imports.append(mod)
-            continue
-        break
+        mod = ".".join(parts)
+        if mod not in seen_imps:
+            seen_imps.add(mod)
+            imports.append(mod)
 
     # 2. Extract declarations while tracking namespace/section scope
     scope_stack: list[tuple[str, str]] = []  # (kind: "namespace"|"section", name)
