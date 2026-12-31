@@ -13,7 +13,7 @@ if str(SRC) not in sys.path:
 
 from goldbach_workbench.auditor import _run_leck_verify_batch, build_self_contained_audit_slice  # noqa: E402
 from goldbach_workbench.catalog import WorkbenchCatalog  # noqa: E402
-from goldbach_workbench.config import WorkbenchConfig  # noqa: E402
+from goldbach_workbench.config import PackageSpec, WorkbenchConfig  # noqa: E402
 from goldbach_workbench.exporter import create_paper_project, export_minimal_bundle  # noqa: E402
 from goldbach_workbench.merger import (  # noqa: E402
     compute_module_cache_key,
@@ -99,6 +99,70 @@ class ScannerAndMergerTests(unittest.TestCase):
             self.assertTrue(d0.nat_sub_risk)
             self.assertEqual(sm.declarations[1].visibility, "private")
             self.assertIn("has_sorry", {fl.code for fl in sm.static_flags})
+
+    def test_module_header_imports(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            f = root / "Demo.lean"
+            f.write_text(
+                "/- copyright -/\nmodule\n\nprelude\n"
+                "public import Init\n"
+                "public meta import Lean.Parser\n"
+                "import all Init\n"
+                "meta import /- split across lines -/\n  Lean.Elab\n"
+                "import Std -- last header import\n"
+                "namespace Demo\n"
+                "import NotInHeader\n",
+                encoding="utf-8",
+            )
+            sm = scan_lean_module("Demo", "demo", f, root)
+            self.assertEqual(sm.imports, ["Init", "Lean.Parser", "Lean.Elab", "Std"])
+
+            f.write_text("prelude\nimport Init\n", encoding="utf-8")
+            self.assertEqual(scan_lean_module("Demo", "demo", f, root).imports, ["Init"])
+
+    def test_quoted_import_segments_and_command_boundary(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            f = root / "Demo.lean"
+            f.write_text(
+                "module\npublic import«Init»import Init.«Prelude»\n"
+                "import all Init\nimport Std#check Nat\n",
+                encoding="utf-8",
+            )
+            sm = scan_lean_module("Demo", "demo", f, root)
+            self.assertEqual(sm.imports, ["Init", "Init.Prelude", "Std"])
+
+            # Unsupported names must not turn into paths, partial imports or a lost tail.
+            f.write_text(
+                "import «../Other»\nimport Demo.«A.B»\nimport Demo.Core'\n"
+                "import «not -- a comment»\nimport «not /- a comment»\nimport Std\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(scan_lean_module("Demo", "demo", f, root).imports, ["Std"])
+
+    def test_module_imports_invalidate_downstream_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            cfg = _make_cfg(tmp / "wb", *_make_fake_base(tmp))
+            for name in ("lib", "app"):
+                root = tmp / name
+                root.mkdir()
+                cfg.packages.append(PackageSpec(name, "library", str(root), str(root), str(root)))
+            lib = tmp / "lib" / "Library.lean"
+            lib.write_text("module\npublic def value : Nat := 1\n", encoding="utf-8")
+            (tmp / "app" / "Client.lean").write_text(
+                "module\npublic import Library\nimport all Library\n", encoding="utf-8"
+            )
+
+            before = scan_workspace(cfg)
+            self.assertEqual(before.cross_package_edges, [("app", "Client", "lib", "Library")])
+            self.assertEqual(before.transitive_closure(["Client"]), ["Library", "Client"])
+
+            lib.write_text("module\npublic def value : Nat := 2\n", encoding="utf-8")
+            after = scan_workspace(cfg)
+            self.assertNotEqual(before.cache_keys["Client"], after.cache_keys["Client"])
+            self.assertNotEqual(before.source_fingerprints["Client"], after.source_fingerprints["Client"])
 
     def test_alignment_collision_and_cycle_guards(self) -> None:
         with tempfile.TemporaryDirectory() as td:
